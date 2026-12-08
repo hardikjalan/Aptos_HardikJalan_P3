@@ -10,7 +10,7 @@ Design: [docs/DESIGN.md](docs/DESIGN.md)
 |---|---|---|
 | 1 | Skeleton, Docker, design v1 | ✅ |
 | 2 | Rule model, money, exact-sum spread | ✅ |
-| 3 | Best-price branch-and-bound + trace | ⏳ |
+| 3 | Best-price branch-and-bound + trace | ✅ |
 | 4 | All rule types + 40-cart golden pack | ⏳ |
 | 5 | Versioning, atomic publish, replay | ⏳ |
 | 6 | Redemption + once-per-30-days across 2 replicas | ⏳ |
@@ -37,6 +37,28 @@ Stop with `Ctrl+C`, or `docker compose down` (add `-v` to wipe the database).
 |---|---|---|
 | GET | `/health` | 200 if the replica can reach Postgres, else 503 |
 | POST | `/rulesets/validate` | Body: JSON array of rules. 200 `{valid:true}` or 422 with `path: message` errors |
+| POST | `/price` | Dry run: `{ rules, cart, context? }` → lowest total, per-line allocations, trace. Nothing stored. |
+
+Example `/price` response (spec "greedy is wrong" cart):
+
+```json
+{
+  "subtotal": 5000, "totalDiscount": 1600, "total": 3400,
+  "lines": [
+    { "lineId": "1", "gross": 4000, "unitDiscount": 1600, "orderDiscountShare": 0, "net": 2400 },
+    { "lineId": "2", "gross": 1000, "unitDiscount": 0, "orderDiscountShare": 0, "net": 1000 }
+  ],
+  "trace": {
+    "applied": [{ "rule": "Y", "type": "item_discount", "units": ["shirt#1", "shirt#2"], "saving": 1600, "times": 2 }],
+    "rejected": [{ "rule": "X", "reason": "worse_total" }],
+    "search": { "relevantRules": 2, "candidates": 2, "nodes": 7, "truncated": false }
+  }
+}
+```
+
+Rejection reasons: `worse_total`, `exclusive_with` (+ `with`), `below_threshold`, `below_threshold_after_discounts`, `requirements_not_met`, `no_saving`, `outside_validity`, `branch_not_eligible`, `customer_required`, `not_nth_visit`, `already_redeemed_in_window`.
+
+Engine micro-benchmark (no HTTP/DB): `npx tsx harness/bench-engine.ts [carts] [seed]`.
 
 Example rule set (all money in minor units, percentages in basis points):
 

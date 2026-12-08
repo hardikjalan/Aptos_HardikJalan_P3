@@ -104,6 +104,11 @@ export const RuleSetSchema = z.array(RuleSchema).superRefine((rules, ctx) => {
   rules.forEach((r, i) => {
     if (seen.has(r.id)) ctx.addIssue({ code: "custom", path: [i, "id"], message: `duplicate rule id "${r.id}"` });
     seen.add(r.id);
+    if (r.stackable && (r.type === "bundle" || r.type === "buy_x_get_y")) {
+      // Stacking "free item" or bundle-price promotions on top of each other has no
+      // clear business meaning; only percentage/fixed discounts may stack.
+      ctx.addIssue({ code: "custom", path: [i, "stackable"], message: `${r.type} rules cannot be stackable` });
+    }
     const c = r.conditions;
     if (c?.validFrom && c.validTo && c.validFrom >= c.validTo) {
       ctx.addIssue({ code: "custom", path: [i, "conditions"], message: "validFrom must be before validTo" });

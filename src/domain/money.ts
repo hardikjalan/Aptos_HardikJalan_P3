@@ -23,8 +23,11 @@ export function percentOf(amount: Minor, bps: BasisPoints): Minor {
   if (!Number.isInteger(bps) || bps < 0 || bps > BPS_100_PERCENT) {
     throw new RangeError(`bps must be an integer in [0, 10000], got ${bps}`);
   }
-  const scaled = BigInt(amount) * BigInt(bps);
-  return Number((scaled + 5_000n) / 10_000n);
+  const product = amount * bps;
+  // Fast path: while the product is a safe integer, plain number math is exact
+  // (this runs in the search's inner loop; BigInt is ~10x slower).
+  if (Number.isSafeInteger(product + 5_000)) return Math.floor((product + 5_000) / 10_000);
+  return Number((BigInt(amount) * BigInt(bps) + 5_000n) / 10_000n);
 }
 
 export function sum(values: readonly Minor[]): Minor {
