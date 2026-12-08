@@ -93,6 +93,12 @@ For `spreadExact(total, weights)`: Σ parts = total exactly; parts ≥ 0; |part 
 | Search blow-up on an adversarial cart | Deterministic node budget + per-rule combination cap; if hit, return best-so-far and set `trace.search.truncated` (harness asserts it never fires on the golden pack or load set). |
 | Duplicate redeem (client retry) | Idempotency key on redeem returns the original result. |
 
+## 6a. How correctness is shown
+- **Golden pack (40 carts)** with hand-computed totals, every one also checked against an **exhaustive brute-force oracle** (`harness/brute-force.ts`) so a slip in hand math cannot bless a bug. 10 carts are traps where the **greedy baseline** (`harness/greedy.ts`, biggest deal first) is wrong — set packing, group locking, and spend thresholds lost to small item discounts.
+- **Random adversarial instances:** 400 per test run, B&B must equal brute force.
+- **Determinism:** each golden cart priced 1000× (traps) / 50× (others) → byte-identical JSON.
+- **Money invariants on every quote:** Σ line nets = total, Σ order shares = order discount, Σ applied savings = total discount.
+
 ## 7. Deliberately left out / open
 - Multi-currency, taxes, branch-specific price lists (rules may filter by branch; prices come in the cart).
 - A rule-authoring UI — rules are JSON over the API.

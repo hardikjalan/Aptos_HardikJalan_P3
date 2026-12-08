@@ -2,7 +2,10 @@
 
 Everything used to **prove** the engine works, kept apart from application code (assessment rule):
 
-- `golden/` — the 40-cart golden pack with expected totals (Stage 4)
+- `golden/cases.ts` — the 40-cart golden pack with hand-computed totals; `golden/run.ts` runs it in-process or against `--url`
+- `brute-force.ts` — exhaustive reference solver (the oracle for golden totals and the random property test)
+- `greedy.ts` — "biggest deal first" baseline, to show which carts a naive engine misprices
+- `bench-engine.ts` — engine-only latency on 500 rules / 30-line carts
 - data generator — 500 rules and 30-line carts (Stage 7)
 - load script — 200 rps, reports p95 (Stage 7)
 - invariant checker — exact-sum spread, determinism, no mixed versions, replay match, once-per-30-days (Stages 5–7)

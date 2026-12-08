@@ -1,12 +1,11 @@
-import fc from "fast-check";
+﻿import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { expandUnits, type Cart } from "../src/domain/cart.js";
 import { parseRuleSet, type Rule } from "../src/domain/rules.js";
-import { buildClasses, generateCandidates, type Candidate } from "../src/engine/candidates.js";
-import { compileRuleSet, relevantRules, type CompiledRule } from "../src/engine/compile.js";
+import { compileRuleSet, relevantRules } from "../src/engine/compile.js";
 import type { PricingContext } from "../src/engine/context.js";
 import { priceCart } from "../src/engine/price.js";
-import { assignUnits, selectOrderRules, stackableSavings, type Pick } from "../src/engine/search.js";
+import { bruteForceSaving } from "../harness/brute-force.js";
 
 const CTX: PricingContext = { pricedAt: "2026-08-03T10:00:00Z" };
 
@@ -42,7 +41,7 @@ describe("spec worked examples", () => {
     expect(q.trace.rejected).toEqual([{ rule: "P", reason: "exclusive_with", with: "Q" }]);
   });
 
-  it("tie-break: equal totals → higher priority wins, then lower id; 1000 runs give identical results", () => {
+  it("tie-break: equal totals â†’ higher priority wins, then lower id; 1000 runs give identical results", () => {
     const cart: Cart = { lines: [line("1", "tea", "drinks", 1000)] };
     const A = { id: "A", type: "item_discount", target: { skus: ["tea"] }, discount: { kind: "fixed", amount: 200 } };
     const B = { ...A, id: "B" };
@@ -55,7 +54,7 @@ describe("spec worked examples", () => {
     for (let i = 0; i < 1000; i++) expect(JSON.stringify(priceCart(compiled, cart, CTX))).toBe(first);
   });
 
-  it("exact spread: 1000 order discount over three 1000 lines → 333/333/334", () => {
+  it("exact spread: 1000 order discount over three 1000 lines â†’ 333/333/334", () => {
     const cart: Cart = { lines: [line("a", "x", "c", 1000), line("b", "y", "c", 1000), line("c", "z", "c", 1000)] };
     const q = price([{ id: "O", type: "order_threshold", minSubtotal: 0, discount: { kind: "fixed", amount: 1000 } }], cart);
     expect(q.lines.map((l) => l.orderDiscountShare)).toEqual([333, 333, 334]);
@@ -69,7 +68,7 @@ describe("rule semantics", () => {
     const item = { id: "I", type: "item_discount", target: { skus: ["b"] }, discount: { kind: "percent", bps: 1000 } };
     const order = { id: "O", type: "order_threshold", minSubtotal: 5000, discount: { kind: "fixed", amount: 1000 } };
     const q = price([item, order], cart);
-    expect(q.total).toBe(4000); // greedy would take I (−100) and lose O: 4900
+    expect(q.total).toBe(4000); // greedy would take I (âˆ’100) and lose O: 4900
     expect(q.trace.applied.map((a) => a.rule)).toEqual(["O"]);
     expect(q.trace.rejected).toEqual([{ rule: "I", reason: "worse_total" }]);
   });
@@ -112,7 +111,7 @@ describe("rule semantics", () => {
     const base = { id: "B", type: "item_discount", target: { skus: ["shirt"] }, discount: { kind: "percent", bps: 4000 } };
     const extra = { id: "S", type: "item_discount", target: { skus: ["shirt"] }, discount: { kind: "percent", bps: 1000 }, stackable: true };
     const q = price([base, extra], cart);
-    expect(q.total).toBe(1080); // 2000 → 1200 → −120
+    expect(q.total).toBe(1080); // 2000 â†’ 1200 â†’ âˆ’120
     expect(q.trace.applied.map((a) => [a.rule, a.saving])).toEqual([["B", 800], ["S", 120]]);
   });
 
@@ -158,74 +157,7 @@ describe("index", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// The search must equal EXHAUSTIVE enumeration. Brute force below tries every
-// multiplicity of every candidate, every subset of stackables, then the exact order
-// choice — no bounds, no pruning. Random small instances, compared on total saving.
-// ---------------------------------------------------------------------------
-function bruteForceSaving(compiledRules: CompiledRule[], cart: Cart): number {
-  const units = expandUnits(cart);
-  const classes = buildClasses(units);
-  const subtotal = units.reduce((s, u) => s + u.price, 0);
-  const cands: Candidate[] = [];
-  const stack: CompiledRule[] = [];
-  const order: CompiledRule[] = [];
-  for (const r of compiledRules) {
-    if (r.def.kind === "order_threshold") order.push(r);
-    else if (r.stackable) stack.push(r);
-    else cands.push(...generateCandidates(r, classes, 1_000_000).candidates);
-  }
-  const avail = classes.map((c) => c.units.length);
-  const owner = new Map<string, string>();
-  const taken = (r: CompiledRule) => !!r.group && owner.has(r.group) && owner.get(r.group) !== r.id;
-  let best = 0;
-  const picks: Pick[] = [];
-  const rec = (i: number, saving: number) => {
-    if (i === cands.length) {
-      const perUnit = assignUnits(units, classes, cands, picks).perUnit;
-      const subsets = 1 << stack.length;
-      for (let mask = 0; mask < subsets; mask++) {
-        const pu = [...perUnit];
-        let s = 0;
-        const added: string[] = [];
-        let ok = true;
-        stack.forEach((r, j) => {
-          if (!(mask & (1 << j))) return;
-          if (taken(r) || (r.group && added.some((g) => g === r.group))) ok = false;
-          for (const [u, v] of stackableSavings(r, units, pu)) {
-            pu[u.index]! += v;
-            s += v;
-          }
-          if (r.group) added.push(r.group);
-        });
-        if (!ok) continue;
-        const groupsNow = new Set([...owner.keys(), ...added]);
-        const o = selectOrderRules(order, subtotal - saving - s, (r) => !!r.group && groupsNow.has(r.group));
-        best = Math.max(best, saving + s + o.saving);
-      }
-      return;
-    }
-    const c = cands[i]!;
-    let maxT = taken(c.rule) ? 0 : Math.min(...c.classes.map((cl, k) => Math.floor(avail[cl]! / c.counts[k]!)));
-    for (let t = 0; t <= maxT; t++) {
-      if (t > 0) {
-        c.classes.forEach((cl, k) => (avail[cl]! -= t * c.counts[k]!));
-        if (c.rule.group && !owner.has(c.rule.group)) owner.set(c.rule.group, c.rule.id);
-        picks.push({ cand: i, times: t });
-      }
-      const ownedHere = t > 0 && c.rule.group && owner.get(c.rule.group) === c.rule.id && !picks.slice(0, -1).some((p) => cands[p.cand]!.rule.id === c.rule.id);
-      rec(i + 1, saving + t * c.saving);
-      if (t > 0) {
-        picks.pop();
-        if (ownedHere) owner.delete(c.rule.group!);
-        c.classes.forEach((cl, k) => (avail[cl]! += t * c.counts[k]!));
-      }
-    }
-  };
-  rec(0, 0);
-  return best;
-}
-
+// The search must equal EXHAUSTIVE enumeration (harness/brute-force.ts: no bounds, no pruning).
 describe("branch-and-bound equals exhaustive search (random adversarial instances)", () => {
   const skus = [
     { sku: "s1", category: "A" },
@@ -261,7 +193,7 @@ describe("branch-and-bound equals exhaustive search (random adversarial instance
         const rs = compileRuleSet(parsed.value);
         const q = priceCart(rs, cart, CTX);
         expect(q.trace.search.truncated).toBe(false);
-        expect(q.totalDiscount).toBe(bruteForceSaving([...rs.rules], cart));
+        expect(q.totalDiscount).toBe(bruteForceSaving(rs, cart, CTX));
         // money invariants on every quote
         expect(q.lines.reduce((s, l) => s + l.net, 0)).toBe(q.total);
         expect(q.lines.reduce((s, l) => s + l.orderDiscountShare, 0)).toBe(q.orderDiscount);

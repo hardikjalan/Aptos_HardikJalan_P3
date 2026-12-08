@@ -11,7 +11,7 @@ Design: [docs/DESIGN.md](docs/DESIGN.md)
 | 1 | Skeleton, Docker, design v1 | ✅ |
 | 2 | Rule model, money, exact-sum spread | ✅ |
 | 3 | Best-price branch-and-bound + trace | ✅ |
-| 4 | All rule types + 40-cart golden pack | ⏳ |
+| 4 | All rule types + 40-cart golden pack | ✅ |
 | 5 | Versioning, atomic publish, replay | ⏳ |
 | 6 | Redemption + once-per-30-days across 2 replicas | ⏳ |
 | 7 | Harness: load (p95) + invariant checker | ⏳ |
@@ -58,7 +58,18 @@ Example `/price` response (spec "greedy is wrong" cart):
 
 Rejection reasons: `worse_total`, `exclusive_with` (+ `with`), `below_threshold`, `below_threshold_after_discounts`, `requirements_not_met`, `no_saving`, `outside_validity`, `branch_not_eligible`, `customer_required`, `not_nth_visit`, `already_redeemed_in_window`.
 
-Engine micro-benchmark (no HTTP/DB): `npx tsx harness/bench-engine.ts [carts] [seed]`.
+## Golden pack
+
+40 carts with hand-computed totals in [harness/golden/cases.ts](harness/golden/cases.ts) — every rule type, exclusivity, tie-breaks, conditions, stacking, spreads, and **10 carts where a greedy "biggest deal first" engine is wrong**. Each expected total is also checked against an exhaustive brute-force solver.
+
+```bash
+npm run golden                                        # in-process engine
+npx tsx harness/golden/run.ts --url http://localhost:8080   # through the running API
+```
+
+Prints expected / engine / greedy per cart, e.g. `G15  3400  3400  4000✗  ok  spec: buy-2-get-cap vs 40% off shirts`, and exits non-zero on any mismatch. The same checks run in `npm test`, plus each cart priced 1000× (greedy-trap carts) or 50× (others) must give byte-identical JSON.
+
+Engine micro-benchmark (no HTTP/DB): `npm run bench:engine -- [carts] [seed]`.
 
 Example rule set (all money in minor units, percentages in basis points):
 
