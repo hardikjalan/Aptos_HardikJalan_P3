@@ -6,6 +6,10 @@ export interface Config {
   replicaId: string;
   /** Fallback poll of the active rule-set pointer (ms). NOTIFY is the fast path. */
   rulesetPollMs: number;
+  /** How long a redeemed-but-unconfirmed order holds its once-per-N-days offers. */
+  reservationTtlSec: number;
+  /** Quotes older than this cannot be redeemed. */
+  quoteTtlSec: number;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -16,5 +20,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     // Shown in /health and response headers so harness runs can tell replicas apart.
     replicaId: env.REPLICA_ID ?? env.HOSTNAME ?? "local",
     rulesetPollMs: Number(env.RULESET_POLL_MS ?? 2000),
+    reservationTtlSec: Number(env.RESERVATION_TTL_SEC ?? 900),
+    quoteTtlSec: Number(env.QUOTE_TTL_SEC ?? 1800),
   };
 }

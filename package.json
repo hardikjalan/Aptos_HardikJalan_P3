@@ -14,7 +14,8 @@
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "golden": "tsx harness/golden/run.ts",
-    "bench:engine": "tsx harness/bench-engine.ts"
+    "bench:engine": "tsx harness/bench-engine.ts",
+    "race": "tsx harness/redeem-race.ts"
   },
   "engines": {
     "node": ">=22"

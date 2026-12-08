@@ -13,7 +13,7 @@ Design: [docs/DESIGN.md](docs/DESIGN.md)
 | 3 | Best-price branch-and-bound + trace | ✅ |
 | 4 | All rule types + 40-cart golden pack | ✅ |
 | 5 | Versioning, atomic publish, replay | ✅ |
-| 6 | Redemption + once-per-30-days across 2 replicas | ⏳ |
+| 6 | Redemption + once-per-30-days across 2 replicas | ✅ |
 | 7 | Harness: load (p95) + invariant checker | ⏳ |
 | 8 | Rule simulation + failure hardening | ⏳ |
 | 9 | Final docs + packaging | ⏳ |
@@ -26,7 +26,10 @@ Prerequisites: Docker Desktop (Compose v2).
 docker compose up --build
 ```
 
-- App: http://localhost:8080 (`GET /health` → `{"status":"ok","db":"up","ruleSetVersion":1}`)
+Starts Postgres, two app replicas (`app1`, `app2`) and nginx in front of them.
+
+- App (through nginx, round robin): http://localhost:8080 (`GET /health` → `{"status":"ok","replica":"app-1","db":"up","ruleSetVersion":1}`). Every response has an `x-replica-id` header.
+- Each replica directly: http://localhost:8081 (app-1), http://localhost:8082 (app-2).
 - The schema is created automatically on start-up. Nothing is priced until a rule set is published (quotes return 503 until then).
 - Postgres: `localhost:55432` (user/password/db: `pricing`) — exposed for the harness.
 
@@ -45,6 +48,10 @@ Stop with `Ctrl+C`, or `docker compose down` (add `-v` to wipe the database).
 | POST | `/rulesets/{version}/rollback` | Re-publish an old version's rules as a new version |
 | POST | `/quotes` | `{ cart }` → priced on the live version, stored; returns `quoteId` + the same body as `/price` |
 | GET | `/quotes/{id}` | Stored quote: inputs (cart, context incl. customer facts) and result |
+| POST | `/orders` | Redeem: `{ quoteId }` + header `Idempotency-Key` → 201 PENDING order with reserved offers; 409 `offer_already_claimed` + `repriced` quote if another order got the offer first |
+| GET | `/orders/{id}` | Order status |
+| POST | `/orders/{id}/confirm` | Payment done → CONFIRMED; the 30-day window starts. 409 `reservation_lost` if the reservation lapsed and was taken |
+| POST | `/orders/{id}/cancel` | Abandon → offers released immediately (otherwise they free themselves after 15 min) |
 | GET | `/quotes/{id}/replay` | Re-price from the stored inputs on the quote's version → `{ match, originalTotal, replayedTotal, differences, replayed }` |
 
 Example `/price` response (spec "greedy is wrong" cart):
@@ -78,6 +85,23 @@ curl localhost:8080/quotes/<quoteId>/replay
 ```
 
 Publishing a new version afterwards does not change the replay of an old quote: it re-prices on the version and customer facts the quote recorded.
+
+### Once per 30 days, across both replicas
+
+```bash
+npm run race        # needs the stack running; 200 quotes → 200 simultaneous redeems via nginx
+```
+
+```
+  ok    200 quotes created, all priced WITH the offer (3100)
+        200 redemptions in 1510 ms; statuses {"201":1,"409":199}
+        served by: {"app-2":100,"app-1":100}
+  ok    exactly 1 redemption succeeded (got 1)
+  ok    every loser re-priced at 3600 with WELCOME → already_redeemed_in_window in the trace
+  ok    Postgres: one CONFIRMED claim, owned by the winner
+```
+
+Stop a replica (`docker compose stop app1`) and traffic keeps flowing through the other; start it again and it comes back on the latest rule set version.
 
 ## Golden pack
 
@@ -132,6 +156,8 @@ docs/       design document
 - Replicas follow a publish within NOTIFY latency (sub-second); if a NOTIFY is lost, within the 2 s poll. During that window another replica can still quote the previous version (each quote records which).
 - Publishes take effect immediately; there are no scheduled publishes (use `validFrom` in rules).
 - Quotes are kept forever.
+- Nth-visit rules are checked at quote time; two orders by one customer confirmed at the same instant could both count as visit N (once-per-30-days does not have this gap).
+- A replica that dies after committing an order but before replying leaves the client with a 502; the client must retry with the same `Idempotency-Key` to get its order.
 
 More in the design doc §7.
 

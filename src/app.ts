@@ -7,6 +7,7 @@ import { compileRuleSet } from "./engine/compile.js";
 import { PricingContextSchema } from "./engine/context.js";
 import { priceCart } from "./engine/price.js";
 import { ServiceUnavailable, type QuoteService } from "./quotes/service.js";
+import type { OrderService } from "./orders/service.js";
 import type { RuleSetRepo } from "./rulesets/repo.js";
 import type { SnapshotStore } from "./rulesets/snapshot-store.js";
 
@@ -22,11 +23,15 @@ export interface AppDeps {
     ruleSets: RuleSetRepo;
     store: SnapshotStore;
     quotes: QuoteService;
+    /** Redemption needs real Postgres transactions; absent in in-memory tests. */
+    orders?: OrderService;
   };
 }
 
 const PublishSchema = z.strictObject({ rules: z.unknown(), note: z.string().max(500).optional() });
 const QuoteRequestSchema = z.strictObject({ cart: CartSchema });
+const RedeemSchema = z.strictObject({ quoteId: z.uuid() });
+const IdempotencyKey = z.string().min(8).max(200);
 const VersionParam = z.coerce.number().int().positive();
 
 const DryRunSchema = z.strictObject({
@@ -170,6 +175,8 @@ function registerPricingRoutes(app: FastifyInstance, p: NonNullable<AppDeps["pri
     return { quoteId: q.id, ...q.result, cart: q.cart, context: q.context, replicaId: q.replicaId };
   });
 
+  if (p.orders) registerOrderRoutes(app, p.orders);
+
   app.get<{ Params: { id: string } }>("/quotes/:id/replay", async (req, reply) => {
     const r = await p.quotes.replay(req.params.id);
     if (!r) {
@@ -177,5 +184,47 @@ function registerPricingRoutes(app: FastifyInstance, p: NonNullable<AppDeps["pri
       return { error: "not_found" };
     }
     return r;
+  });
+}
+
+function registerOrderRoutes(app: FastifyInstance, orders: OrderService): void {
+  // Redeem a quote. Idempotency-Key header is required: a client retry (timeout, double
+  // click) must return the first answer, never create a second order or a second claim.
+  app.post("/orders", async (req, reply) => {
+    const key = IdempotencyKey.safeParse(req.headers["idempotency-key"]);
+    const body = RedeemSchema.safeParse(req.body);
+    if (!key.success || !body.success) {
+      reply.code(422);
+      return {
+        errors: [
+          ...(key.success ? [] : ["Idempotency-Key header: required, 8-200 chars"]),
+          ...(body.success ? [] : formatIssues(body.error.issues)),
+        ],
+      };
+    }
+    const out = await orders.redeem(body.data.quoteId, key.data);
+    reply.code(out.status);
+    return out.body;
+  });
+
+  app.get<{ Params: { id: string } }>("/orders/:id", async (req, reply) => {
+    const o = await orders.get(req.params.id);
+    if (!o) {
+      reply.code(404);
+      return { error: "not_found" };
+    }
+    return o;
+  });
+
+  app.post<{ Params: { id: string } }>("/orders/:id/confirm", async (req, reply) => {
+    const out = await orders.confirm(req.params.id);
+    reply.code(out.status);
+    return out.body;
+  });
+
+  app.post<{ Params: { id: string } }>("/orders/:id/cancel", async (req, reply) => {
+    const out = await orders.cancel(req.params.id);
+    reply.code(out.status);
+    return out.body;
   });
 }

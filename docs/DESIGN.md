@@ -1,6 +1,6 @@
 # P3 — Promotion & Pricing Engine: Design
 
-> Status: engine, golden pack, versioning and replay are built. Sections marked *(planned)* describe what later stages build; this doc is updated each stage so the diagram always matches what exists.
+> Status: engine, golden pack, versioning, replay and redemption across 2 replicas are built. Sections marked *(planned)* describe what later stages build; this doc is updated each stage so the diagram always matches what exists.
 
 ## 1. The hard core (named up front)
 
@@ -56,7 +56,7 @@ Validation is **strict** (unknown keys rejected — a typo must not silently cha
 ### Spread guarantees (built in Stage 2 — `src/domain/spread.ts`, property-tested)
 For `spreadExact(total, weights)`: Σ parts = total exactly; parts ≥ 0; |part − exact share| < 1; if total ≤ Σ weights then part ≤ weight (a line is never discounted below zero). BigInt internally, because `total × weight` can pass 2⁵³. Refund for a returned line = gross − unit discount − its order-discount share.
 
-## 3. Components *(nginx + second replica arrive with redemption; everything else below exists)*
+## 3. Components (as built; `docker-compose.yml`, `deploy/nginx.conf`)
 
 ```
             ┌──────────── docker compose ─────────────────────────────┐
@@ -66,7 +66,7 @@ For `spreadExact(total, weights)`: Σ parts = total exactly; parts ≥ 0; |part 
             │                         │   compiled, swapped atomically)│
             │                         ├─ Pricer (index → candidates →  │
             │                         │   branch-and-bound → spread)   │
-            │                         ├─ QuoteRepo / ClaimService      │
+            │                         ├─ QuoteService / OrderService   │
             │                         └─ LISTEN ruleset_published      │
             │   Postgres 16  ◄────────────────────────────────────────┘│
             └──────────────────────────────────────────────────────────┘
@@ -79,7 +79,8 @@ For `spreadExact(total, weights)`: Σ parts = total exactly; parts ≥ 0; |part 
 - `publish_log(seq, version, previous_version, published_at)`: audit chain of pointer moves.
 - `quotes(id uuid PK, version FK, priced_at, customer_id, cart JSONB, context JSONB, result JSONB, total, replica_id)`: inputs **and** output; `context` holds pricing time, branch and the customer facts used. Written once, never updated.
 - `orders(id PK, quote_id FK, customer_id, status PENDING|CONFIRMED|ABANDONED, idempotency_key UNIQUE, total, result, confirmed_at)`; partial index on confirmed orders per customer (visit count).
-- `offer_claims(customer_id, rule_id, status RESERVED|CONFIRMED|RELEASED, order_id, window_days, claimed_at, expires_at, PK(customer_id, rule_id))`. Read now for quotes; written by redemption *(planned)*.
+- `offer_claims(customer_id, rule_id, status RESERVED|CONFIRMED|RELEASED, order_id, window_days, claimed_at, expires_at, PK(customer_id, rule_id))`. Read for quotes; written by redemption.
+- Migration `002_redemption`: `UNIQUE(orders.quote_id)` (a quote becomes at most one order) and `orders.claim_rule_ids` (claims to re-check at confirm).
 
 Migrations are TypeScript strings compiled into the app, applied at start-up under a Postgres advisory lock (several replicas starting together is safe; tested).
 
@@ -88,6 +89,17 @@ Migrations are TypeScript strings compiled into the app, applied at start-up und
 - **Replica** (`SnapshotStore`): one reference to an immutable compiled snapshot. On NOTIFY (dedicated LISTEN connection, auto-reconnect with backoff) or a 2 s poll, read the pointer; if it moved **forward**, compile fully, then swap the reference. Versions never move backwards, so a slow poll that read an old pointer cannot undo a newer swap; **rollback is therefore a new version** with old rules (`POST /rulesets/{v}/rollback`).
 - **Quote** (`POST /quotes`): take the snapshot reference once → read customer facts → pure engine → store inputs + result. A publish landing while the quote waits on the DB does not touch it (tested by interleaving).
 - **Replay** (`GET /quotes/{id}/replay`): load inputs, compile that version (LRU of 16 compiled versions; concurrent replays share one compile), run the engine, compare with the stored result as JSON values, report `match` and the differing paths.
+
+### Redemption as built (`src/orders/service.ts`)
+`POST /orders {quoteId}` + `Idempotency-Key` header, one transaction:
+1. Load the quote (404 / 410 if older than 30 min). Claimable rules = rules **applied** in the quote that carry `oncePerDays`, read from the quote's own version.
+2. Insert a PENDING order `ON CONFLICT (idempotency_key) DO NOTHING`. A concurrent request with the same key waits on the unique index, then returns the stored answer (20 simultaneous retries → 1 order, tested).
+3. For each claimable rule, in id order (no deadlocks): `INSERT INTO offer_claims … ON CONFLICT (customer_id, rule_id) DO UPDATE SET <reserve for this order, expires now()+15 min> WHERE <existing claim is free> RETURNING`. No row back = lost.
+4. Lost any → ROLLBACK (the order and any claims taken vanish together), re-price the cart with fresh facts (the winner's claim is now visible, so the trace shows `already_redeemed_in_window`), answer 409 with the new quote. Otherwise COMMIT, 201 PENDING with `reservedUntil`.
+
+`POST /orders/{id}/confirm` turns this order's RESERVED claims into CONFIRMED (window starts now). If a reservation lapsed **and** another order took it, fewer rows update → the order is ABANDONED and 409 `reservation_lost`. `POST /orders/{id}/cancel` releases at once. All times are the **database clock**, so replica clock skew cannot change who wins.
+
+**Why this is safe across replicas:** every claimant for (customer, rule), on any replica, must write the same primary-key row. Postgres makes a second inserter wait until the first transaction ends and then checks the `WHERE` against the committed row. That is a per-row serialisation point, not an application lock, so different customers never wait on each other. Measured through nginx → 2 replicas: 200 simultaneous redemptions → exactly 1 success, 199 re-priced (`harness/redeem-race.ts`, also in `npm run test:db`).
 
 ## 5. Consistency model
 - **Rule sets:** strongly consistent in Postgres; replicas are eventually consistent within NOTIFY latency (measured: well under 1 s in tests), with the 2 s poll as the worst case if a NOTIFY is lost. Guarantee: *every quote is priced against exactly one version and records it.* The replica that publishes sees its own write immediately; another replica may price on the previous version for that short window. I chose this over a synchronous "all replicas acknowledged" publish because marketing publishes are rare and a few hundred ms of the old price is acceptable, while blocking quotes during a publish is not.
@@ -98,7 +110,10 @@ Migrations are TypeScript strings compiled into the app, applied at start-up und
 | Failure | Handling |
 |---|---|
 | A replica misses a NOTIFY (connection blip) | Poll `active_rule_set` every few seconds; on LISTEN reconnect, re-read pointer. |
-| Replica crashes after reserving a claim, before confirm | Reservation expires (`expires_at`); next claimant's conditional upsert treats it as free. |
+| Replica crashes after reserving a claim, before confirm | Reservation expires (`expires_at`); next claimant's conditional upsert treats it as free. No cleanup job needed (tested with a 1 s TTL). |
+| Replica dies mid-request | Transaction not committed → rolled back by Postgres, nothing claimed. Committed but reply lost → the client retries with the same Idempotency-Key and gets the original order. nginx never re-sends a POST that reached a replica. |
+| One replica down | nginx `max_fails=1` + `proxy_next_upstream` on connect error / 502 / 503: traffic moves to the other replica (stopped app1: 20/20 quotes OK). On restart a replica reads the active pointer before serving, so it comes back on the latest version. |
+| Late confirm after reservation lapsed and was taken | Confirm updates fewer claim rows than expected → order ABANDONED, 409 `reservation_lost` (tested). |
 | Postgres down | `/health` → 503 so the LB stops routing; quotes needing customer facts fail fast with a clear error; redeem never confirms without a committed claim. |
 | Search blow-up on an adversarial cart | Deterministic node budget + per-rule combination cap; if hit, return best-so-far and set `trace.search.truncated` (harness asserts it never fires on the golden pack or load set). |
 | Duplicate redeem (client retry) | Idempotency key on redeem returns the original result. |
@@ -119,6 +134,7 @@ Migrations are TypeScript strings compiled into the app, applied at start-up und
 ## 7. Deliberately left out / open
 - Multi-currency, taxes, branch-specific price lists (rules may filter by branch; prices come in the cart).
 - A rule-authoring UI — rules are JSON over the API.
+- **Nth-visit is checked at quote time only.** Two orders by the same customer confirmed at the same moment could both be "visit 3". Fix if needed: treat the Nth-visit reward as a claim keyed (customer, rule, month), using the same conditional upsert.
 - **Decided:** the per-quote customer-facts read stays (one indexed round trip, 2 s timeout, only when the cart has a customer). Trusting facts sent by the caller would let a client claim "first visit" every time; caching them would make once-per-30-days wrong right after a redemption. Rule evaluation itself never touches the DB.
 - Quote retention/expiry: quotes are kept forever; a real system would archive them after the return window.
 - Draft/scheduled publishes ("go live at 09:00"): publish is immediate; rules can use `validFrom` instead.

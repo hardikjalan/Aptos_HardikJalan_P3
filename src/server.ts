@@ -3,6 +3,7 @@ import { buildApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import { PgCustomerFactsRepo } from "./customers/facts.js";
 import { migrate } from "./db/migrate.js";
+import { OrderService } from "./orders/service.js";
 import { PgQuoteRepo } from "./quotes/repo.js";
 import { QuoteService } from "./quotes/service.js";
 import { startPublishListener } from "./rulesets/listener.js";
@@ -44,12 +45,19 @@ const quotes = new QuoteService({
   now: () => new Date(),
 });
 
+const orders = new OrderService({
+  pool,
+  store,
+  quotes,
+  config: { reservationTtlSec: config.reservationTtlSec, quoteTtlSec: config.quoteTtlSec },
+});
+
 const app = buildApp({
   replicaId: config.replicaId,
   pingDb: async () => {
     await pool.query("SELECT 1");
   },
-  pricing: { ruleSets, store, quotes },
+  pricing: { ruleSets, store, quotes, orders },
 });
 
 await store.refresh();

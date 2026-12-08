@@ -82,4 +82,14 @@ CREATE TABLE offer_claims (
 );
 `,
   },
+  {
+    id: "002_redemption",
+    sql: `
+-- A quote can be turned into at most one order.
+CREATE UNIQUE INDEX orders_quote_once ON orders (quote_id);
+-- Which once-per-N-days rules this order holds claims on (checked again at confirm).
+ALTER TABLE orders ADD COLUMN claim_rule_ids text[] NOT NULL DEFAULT '{}';
+CREATE INDEX offer_claims_order ON offer_claims (order_id);
+`,
+  },
 ];
