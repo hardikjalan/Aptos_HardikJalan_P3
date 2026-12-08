@@ -30,11 +30,17 @@ export class MemoryRuleSetRepo implements RuleSetRepo {
 export class MemoryQuoteRepo implements QuoteRepo {
   rows = new Map<string, StoredQuote>();
   async insert(q: StoredQuote) {
+    if (this.failInsert) throw new Error("connect ECONNREFUSED 127.0.0.1:5432");
     this.rows.set(q.id, roundTrip(q));
   }
   async get(id: string) {
     return this.rows.get(id) ?? null;
   }
+  async recent(limit: number) {
+    return [...this.rows.values()].reverse().slice(0, limit);
+  }
+  /** Makes insert() throw, like a database that has gone away. */
+  failInsert = false;
 }
 
 export class MemoryFacts implements CustomerFactsRepo {

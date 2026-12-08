@@ -8,6 +8,9 @@ Everything used to **prove** the system works, kept apart from application code 
 | `load.ts` | Open-loop load on `POST /quotes`: fixed arrival rate, latency measured from the *due* time (no coordinated omission). Prints p50–p99, errors, per-replica split, the server's own `Server-Timing` (facts / engine / store), versions seen. `--publish-every N` publishes new versions during the run. Writes `results/load-*.json`. | `npm run load -- --rps 200 --duration 60` |
 | `invariants.ts` | Reads Postgres and checks every stored quote and order: exact money sums, one published version per quote (+ replica lag), N random replays through the API, once-per-N-days never doubled, order total = quote total. | `npm run invariants` |
 | `redeem-race.ts` | 200 simultaneous redemptions for one customer through nginx → 2 replicas; asserts exactly 1 success. | `npm run race` |
+| `simulate.ts` | Runs a draft rule set through `POST /rulesets/simulate` (recent real carts, read-only) and prints money change, carts cheaper/dearer, rules moving most, unused rules, engine time, warnings. | `npm run simulate -- --rules draft.json` |
+| `chaos.ts` | Failure drill: quotes + redemptions at 40/s through nginx while it stops app2, SIGKILLs app1 and restarts Postgres. Redemptions retry with the same Idempotency-Key. Fails on any 500, any key with two orders, or any redemption that never succeeds. | `npm run chaos` |
+| `optimality-gap.ts` | Engine only: prices carts at several node budgets and against a 1,000,000-node reference; reports latency, truncation and how much customers would be overcharged. | `npx tsx harness/optimality-gap.ts realistic 30` |
 | `golden/` | 40 hand-computed carts; `run.ts` runs them in-process or against `--url`. | `npm run golden` |
 | `brute-force.ts` | Exhaustive reference solver (oracle for golden totals and the random property test). | used by tests |
 | `greedy.ts` | "Biggest deal first" baseline, to show which carts a naive engine misprices. | used by golden |
@@ -19,8 +22,11 @@ Everything used to **prove** the system works, kept apart from application code 
 docker compose up --build -d
 npm run race                                   # once-per-30-days: 200 redeems → 1 success
 npm run load -- --rps 60 --duration 30 --publish-every 5
+npm run chaos                                  # break replicas and Postgres under traffic
 npm run invariants                             # everything stored must still add up
 ```
+
+The generator was corrected in stage 8: it used to stack several large order-level discounts so every cart came out free, which made the search look far faster than it is (see the main README).
 
 Docker Desktop on Windows forwards ports through a proxy that struggles with many concurrent connections. For numbers that reflect the service rather than the proxy, run the load client inside the compose network:
 

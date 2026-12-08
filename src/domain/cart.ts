@@ -6,8 +6,8 @@ export const CartLineSchema = z.strictObject({
   lineId: z.string().min(1).max(64),
   sku: z.string().min(1).max(64),
   category: z.string().min(1).max(64),
-  /** Price of ONE unit, integer minor units. */
-  unitPrice: z.number().int().nonnegative(),
+  /** Price of ONE unit, integer minor units. Capped so 100 lines × 100 units stays a safe integer (≤ 10^14). */
+  unitPrice: z.number().int().nonnegative().max(10_000_000_000),
   qty: z.number().int().min(1).max(100),
 });
 

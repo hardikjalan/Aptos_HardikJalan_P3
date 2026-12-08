@@ -18,7 +18,9 @@
     "race": "tsx harness/redeem-race.ts",
     "generate": "tsx harness/generate.ts",
     "load": "tsx harness/load.ts",
-    "invariants": "tsx harness/invariants.ts"
+    "invariants": "tsx harness/invariants.ts",
+    "simulate": "tsx harness/simulate.ts",
+    "chaos": "tsx harness/chaos.ts"
   },
   "engines": {
     "node": ">=22"

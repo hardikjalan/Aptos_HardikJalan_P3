@@ -62,8 +62,10 @@ const orders = new OrderService({
   config: { reservationTtlSec: config.reservationTtlSec, quoteTtlSec: config.quoteTtlSec },
 });
 
+let draining = false;
 const app = buildApp({
   replicaId: config.replicaId,
+  isDraining: () => draining,
   pingDb: async () => {
     await pool.query("SELECT 1");
   },
@@ -77,8 +79,17 @@ const listener = startPublishListener(store, {
   log: app.log,
 });
 
+/** How long a stopping replica keeps serving with "Connection: close" before it closes. */
+const DRAIN_MS = 1500;
+
 async function shutdown(signal: string): Promise<void> {
-  app.log.info({ signal }, "shutting down");
+  if (draining) return;
+  // Drain first: nginx keeps idle keep-alive connections to us and may send a request on one
+  // just as we close it (seen as a 502 in the chaos drill). Answering with Connection: close
+  // for a moment makes nginx retire those connections while we are still serving.
+  draining = true;
+  app.log.info({ signal, drainMs: DRAIN_MS }, "draining");
+  await new Promise((r) => setTimeout(r, DRAIN_MS));
   await app.close();
   await listener.stop();
   await engine?.close();

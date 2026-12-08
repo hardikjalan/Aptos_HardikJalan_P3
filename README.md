@@ -15,7 +15,7 @@ Design: [docs/DESIGN.md](docs/DESIGN.md)
 | 5 | Versioning, atomic publish, replay | ✅ |
 | 6 | Redemption + once-per-30-days across 2 replicas | ✅ |
 | 7 | Harness: load (p95) + invariant checker | ✅ (200 rps target not met on this laptop, see Performance) |
-| 8 | Rule simulation + failure hardening | ⏳ |
+| 8 | Rule simulation + failure hardening | ✅ (and it exposed an engine weakness, see Known limits) |
 | 9 | Final docs + packaging | ⏳ |
 
 ## Run it
@@ -52,6 +52,7 @@ Stop with `Ctrl+C`, or `docker compose down` (add `-v` to wipe the database).
 | GET | `/orders/{id}` | Order status |
 | POST | `/orders/{id}/confirm` | Payment done → CONFIRMED; the 30-day window starts. 409 `reservation_lost` if the reservation lapsed and was taken |
 | POST | `/orders/{id}/cancel` | Abandon → offers released immediately (otherwise they free themselves after 15 min) |
+| POST | `/rulesets/simulate` | Draft rules re-priced on recent real carts: `{ rules, sample?, baseline? }` → money change, carts cheaper/dearer, per-rule effect, unused rules, engine time, warnings. Nothing stored. |
 | GET | `/quotes/{id}/replay` | Re-price from the stored inputs on the quote's version → `{ match, originalTotal, replayedTotal, differences, replayed }` |
 
 Example `/price` response (spec "greedy is wrong" cart):
@@ -103,6 +104,34 @@ npm run race        # needs the stack running; 200 quotes → 200 simultaneous r
 
 Stop a replica (`docker compose stop app1`) and traffic keeps flowing through the other; start it again and it comes back on the latest rule set version.
 
+### Try a rule change before publishing it
+
+```bash
+npx tsx harness/simulate.ts --rules my-draft.json --sample 500
+# re-priced 500 recent quotes (versions {"12":500}) in 10.1 s
+# discount given: … → … (-1864.56, -61.93%)
+# carts: 0 cheaper, 200 dearer, 0 unchanged
+# engine under draft: p50 5.31 ms, p95 37.91 ms, max 336.15 ms, 6 truncated
+# WARNING: draft engine p95 37.91 ms is over the 25 ms budget …
+# WARNING: 483 draft rule(s) would not apply to any sampled cart
+```
+
+Each stored quote is re-priced with **its own stored context** (time, branch, the customer's visit count and claims at that moment) under the draft, and compared with the live version on the same inputs (`baseline: "active"`, so the difference is only the rule change) or with what customers were actually quoted (`"recorded"`). It warns about slow drafts, searches cut short, big swings in discount, and rules no cart would use (a typo in a category usually shows up here).
+
+### When things break
+
+`npx tsx harness/chaos.ts` keeps quotes and redemptions flowing through nginx (40/s) while it stops a replica, SIGKILLs the other, and restarts Postgres. Measured:
+
+| Phase | Quotes | Redeem attempts |
+|---|---|---|
+| steady | 320 × 201 | 106 × 201 |
+| app2 stopped (graceful, drains 1.5 s first) | 320 × 201 | 107 × 201 |
+| app1 SIGKILLed | 319 × 201, 1 × 502 (the request on it at that instant) | 107 × 201 |
+| Postgres restart | 291 × 201, 29 × 503 | 97 × 201 (retried with the same key) |
+| recovered | 320 × 201 | 107 × 201 |
+
+524 redemptions, all eventually succeeded, none produced two orders, no 500s; `npm run invariants` holds afterwards. Database errors anywhere become `503 database_unavailable` (quotes: `quote_store_unavailable` — a quote that cannot be stored is not handed out); unexpected errors become `500 {"error":"internal_error"}` with nothing internal leaked; bad JSON 400, wrong content type 415, bodies over 1 MB 413.
+
 ## Golden pack
 
 40 carts with hand-computed totals in [harness/golden/cases.ts](harness/golden/cases.ts) — every rule type, exclusivity, tie-breaks, conditions, stacking, spreads, and **10 carts where a greedy "biggest deal first" engine is wrong**. Each expected total is also checked against an exhaustive brute-force solver.
@@ -131,6 +160,8 @@ curl -X POST localhost:8080/rulesets/validate -H "content-type: application/json
 ```
 
 ## Performance (measured, not assumed)
+
+> **Correction found in stage 8.** The load/benchmark numbers below were measured with a generator that stacked several large order-level discounts, so *every* cart came out free; the search then proves the optimum almost immediately. The rule simulation report exposed this (all 500 carts at total 0). With the generator fixed (realistic discounts, ~3% order rules, few stackable), the engine is much slower and often cannot prove the best price within its node budget — see Known limits. The numbers below are kept as measured, for the record; they overstate the engine on realistic data.
 
 Laptop: 4-core Intel i5-1035G1 (1.0 GHz base), Docker Desktop on Windows, everything (VM, Postgres, nginx, 2 replicas, load client) on the same machine. Full tool list in [harness/README.md](harness/README.md).
 
@@ -175,7 +206,7 @@ docs/       design document
 ## Known limits
 
 - **200 rps at p95 < 50 ms is not reached on the development laptop** (knee ~60–80 rps). By the measured cost per quote it needs about twice the CPU; scale with `ENGINE_WORKERS` and replicas.
-- On rare rule sets where dozens of rules crowd into a few exclusivity groups, the search cannot prove optimality within its 50,000-node budget; it returns the best found and sets `trace.search.truncated: true` (seen on 1 of 10 random stress rule sets).
+- **The best-price search does not scale to realistic 500-rule sets yet.** On the corrected generator (`npx tsx harness/optimality-gap.ts realistic 30`), with the shipped 50,000-node budget 22 of 30 thirty-line carts hit the budget (engine p50 33 ms, p95 91 ms), and 15 of 30 were priced above the best price found with a 1,000,000-node budget — 0.31% of revenue in total, at most 34.68 on one cart. Even 1,000,000 nodes cannot prove the optimum for 13 of the 30, so the true gap is at least this. The cause is packing: bundles and buy-X-get-Y deals compete for the same units, and the search's per-unit upper bound cannot see that conflict, so it cannot prune. Truncated quotes are flagged (`trace.search.truncated: true`) and stay consistent (replay gives the same price), but they may not be the lowest. Being fixed next: split each cart into independent components (deals that share no units or groups), solve each exactly, and a packing-aware bound.
 - Quote inserts are asynchronously committed: a Postgres crash can lose the last few hundred ms of quotes (orders and claims are fully durable).
 - Replicas follow a publish within NOTIFY latency (sub-second); if a NOTIFY is lost, within the 2 s poll. During that window another replica can still quote the previous version (each quote records which).
 - Publishes take effect immediately; there are no scheduled publishes (use `validFrom` in rules).

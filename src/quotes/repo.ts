@@ -16,6 +16,8 @@ export interface StoredQuote {
 export interface QuoteRepo {
   insert(q: StoredQuote): Promise<void>;
   get(id: string): Promise<StoredQuote | null>;
+  /** The most recent quotes, newest first (rule simulation samples real carts from these). */
+  recent(limit: number): Promise<StoredQuote[]>;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -70,5 +72,13 @@ export class PgQuoteRepo implements QuoteRepo {
     return row
       ? { id: row.id, version: row.version, cart: row.cart, context: row.context, result: row.result, replicaId: row.replica_id }
       : null;
+  }
+
+  async recent(limit: number): Promise<StoredQuote[]> {
+    const r = await this.pool.query<{ id: string; version: number; cart: Cart; context: PricingContext; result: PriceResult; replica_id: string }>(
+      "SELECT id, version, cart, context, result, replica_id FROM quotes ORDER BY priced_at DESC, id LIMIT $1",
+      [limit],
+    );
+    return r.rows.map((row) => ({ id: row.id, version: row.version, cart: row.cart, context: row.context, result: row.result, replicaId: row.replica_id }));
   }
 }

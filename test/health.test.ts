@@ -21,4 +21,15 @@ describe("GET /health", () => {
     expect(res.statusCode).toBe(503);
     expect(res.json()).toMatchObject({ status: "degraded", db: "down" });
   });
+
+  it("while draining: health says 503 so nothing new is routed here, and every reply closes its connection", async () => {
+    let draining = false;
+    const app = buildApp({ replicaId: "r1", pingDb: async () => {}, isDraining: () => draining });
+    expect((await app.inject({ method: "GET", url: "/health" })).headers.connection).not.toBe("close");
+    draining = true;
+    const res = await app.inject({ method: "GET", url: "/health" });
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toMatchObject({ status: "draining" });
+    expect(res.headers.connection).toBe("close");
+  });
 });

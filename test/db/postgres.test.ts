@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { buildApp } from "../../src/app.js";
 import { PgCustomerFactsRepo } from "../../src/customers/facts.js";
 import { migrate } from "../../src/db/migrate.js";
 import { MIGRATIONS } from "../../src/db/schema.js";
@@ -196,5 +197,51 @@ describe("no quote mixes versions; every replay matches", () => {
 
     const replays = await Promise.all(quotes.map((q) => replicas[1]!.svc.replay(q.quoteId)));
     expect(replays.filter((r) => !r?.match)).toEqual([]);
+  });
+});
+
+describe("Postgres drops our connections (restart, failover, admin kill)", () => {
+  beforeAll(resetSchema);
+
+  const killAll = (appName: string) =>
+    pool.query("SELECT count(pg_terminate_backend(pid))::int AS n FROM pg_stat_activity WHERE application_name = $1", [appName]);
+
+  it("quotes answer 503 at worst, never 500, and recover without a restart", async () => {
+    const victim = new pg.Pool({ connectionString: TEST_URL, max: 4, application_name: "victim-app" });
+    victim.on("error", () => {}); // as in server.ts: an idle client dying must not crash the process
+    try {
+      const ruleSets = new PgRuleSetRepo(victim);
+      const store = new SnapshotStore(ruleSets);
+      const quotes = new QuoteService({ store, quotes: new PgQuoteRepo(victim), facts: new PgCustomerFactsRepo(victim), replicaId: "v", now: () => new Date() });
+      const app = buildApp({ replicaId: "v", pingDb: async () => void (await victim.query("SELECT 1")), pricing: { ruleSets, store, quotes } });
+      await app.inject({ method: "POST", url: "/rulesets", payload: shirtSale(10) });
+      const quote = () => app.inject({ method: "POST", url: "/quotes", payload: { cart: { ...CART, customerId: "c1" } } });
+      // Warm the pool so there are idle connections to kill.
+      await Promise.all(Array.from({ length: 4 }, quote));
+
+      const { n } = (await killAll("victim-app")).rows[0]!;
+      expect(n).toBeGreaterThan(0);
+
+      const statuses: number[] = [];
+      for (let i = 0; i < 6; i++) statuses.push((await quote()).statusCode);
+      expect(statuses.every((s) => s === 201 || s === 503)).toBe(true);
+      expect(statuses.at(-1)).toBe(201); // pool replaced the dead connections
+      expect((await app.inject({ method: "GET", url: "/health" })).statusCode).toBe(200);
+      await app.close();
+    } finally {
+      await victim.end();
+    }
+  });
+
+  it("the LISTEN connection reconnects by itself and NOTIFY works again (poll disabled)", async () => {
+    const repo = new PgRuleSetRepo(pool);
+    const store = new SnapshotStore(repo);
+    listeners.push(startPublishListener(store, { connectionString: `${TEST_URL}?application_name=victim-listen`, pollMs: 0 }));
+    await new Promise((r) => setTimeout(r, 300));
+    expect((await killAll("victim-listen")).rows[0]!.n).toBe(1);
+
+    await new Promise((r) => setTimeout(r, 1200)); // first retry after 500 ms
+    const { version } = await repo.publish(shirtSale(35));
+    await waitFor(() => store.current()?.version === version, 3000);
   });
 });

@@ -10,6 +10,7 @@ import { ServiceUnavailable, type QuoteService, type QuoteTimings } from "./quot
 import type { OrderService } from "./orders/service.js";
 import type { RuleSetRepo } from "./rulesets/repo.js";
 import type { SnapshotStore } from "./rulesets/snapshot-store.js";
+import { simulate } from "./simulation/simulate.js";
 
 /** What the HTTP layer needs from the outside world. Injected so tests run without Postgres. */
 export interface AppDeps {
@@ -18,6 +19,8 @@ export interface AppDeps {
   pingDb: () => Promise<void>;
   /** Clock, injectable for tests. */
   now?: () => Date;
+  /** True once SIGTERM arrived: keep serving, but tell nginx to stop reusing connections. */
+  isDraining?: () => boolean;
   /** Versioned rule sets + quotes. Absent in pure-engine tests; those routes are then not registered. */
   pricing?: {
     ruleSets: RuleSetRepo;
@@ -34,6 +37,27 @@ const RedeemSchema = z.strictObject({ quoteId: z.uuid() });
 const IdempotencyKey = z.string().min(8).max(200);
 const VersionParam = z.coerce.number().int().positive();
 
+const SimulateSchema = z.strictObject({
+  rules: z.unknown(),
+  /** How many of the most recent stored quotes to re-price. */
+  sample: z.number().int().min(1).max(2000).default(200),
+  /** Compare against the active version re-priced on the same inputs, or the totals customers were actually quoted. */
+  baseline: z.enum(["active", "recorded"]).default("active"),
+});
+
+/** Engine time a draft may take per cart before the simulation warns (the p95 < 50 ms target, all-in). */
+const ENGINE_BUDGET_MS = 25;
+
+/** Postgres is down, restarting or too slow: say so with a 503 the balancer and client understand. */
+const DB_DOWN_CODES = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "ENOTFOUND", "57P01", "57P02", "57P03", "57014", "08000", "08001", "08003", "08006"]);
+export function isDbUnavailable(err: unknown): boolean {
+  const e = err as { code?: string; message?: string };
+  return (
+    (typeof e?.code === "string" && DB_DOWN_CODES.has(e.code)) ||
+    /Connection terminated|timeout exceeded when trying to connect|Client has encountered a connection error/i.test(e?.message ?? "")
+  );
+}
+
 const DryRunSchema = z.strictObject({
   rules: RuleSetSchema,
   cart: CartSchema,
@@ -41,16 +65,43 @@ const DryRunSchema = z.strictObject({
 });
 
 export function buildApp(deps: AppDeps): FastifyInstance {
-  const app = Fastify({ logger: process.env.NODE_ENV !== "test" });
+  // 1 MB: a 500-rule set is ~150 KB and a 100-line cart ~15 KB; anything bigger is a mistake or abuse.
+  const app = Fastify({ logger: process.env.NODE_ENV !== "test", bodyLimit: 1_048_576 });
   const now = deps.now ?? (() => new Date());
+
+  // One place that turns failures into answers a client can act on, without leaking internals.
+  app.setErrorHandler((err, req, reply) => {
+    if (err instanceof ServiceUnavailable) {
+      reply.code(503).send({ error: err.code, message: err.message });
+      return;
+    }
+    if (isDbUnavailable(err)) {
+      req.log.warn({ err }, "database unavailable");
+      reply.code(503).send({ error: "database_unavailable", message: "the database is unreachable; retry shortly" });
+      return;
+    }
+    const status = (err as { statusCode?: number }).statusCode ?? 500;
+    if (status < 500) {
+      // Fastify's own client errors: bad JSON (400), body too large (413), wrong content type (415).
+      reply.code(status).send({ error: (err as { code?: string }).code ?? "bad_request", message: (err as Error).message });
+      return;
+    }
+    req.log.error({ err }, "unhandled error");
+    reply.code(500).send({ error: "internal_error" });
+  });
 
   app.addHook("onSend", async (_req, reply) => {
     reply.header("x-replica-id", deps.replicaId);
+    if (deps.isDraining?.()) reply.header("connection", "close");
   });
 
   // Readiness: the replica only reports healthy when it can reach Postgres,
   // so docker compose / a load balancer never routes to a replica that cannot redeem.
   app.get("/health", async (_req, reply) => {
+    if (deps.isDraining?.()) {
+      reply.code(503);
+      return { status: "draining", replica: deps.replicaId };
+    }
     try {
       await deps.pingDb();
       return { status: "ok", replica: deps.replicaId, db: "up", ruleSetVersion: deps.pricing?.store.current()?.version ?? null };
@@ -94,14 +145,6 @@ export function buildApp(deps: AppDeps): FastifyInstance {
 }
 
 function registerPricingRoutes(app: FastifyInstance, p: NonNullable<AppDeps["pricing"]>): void {
-  app.setErrorHandler((err, _req, reply) => {
-    if (err instanceof ServiceUnavailable) {
-      reply.code(503).send({ error: err.code, message: err.message });
-      return;
-    }
-    reply.send(err);
-  });
-
   // Publish a new version. Body: a rules array, or { rules, note }. Validated first; the
   // version number, pointer move and NOTIFY happen in one transaction.
   app.post("/rulesets", async (req, reply) => {
@@ -120,6 +163,29 @@ function registerPricingRoutes(app: FastifyInstance, p: NonNullable<AppDeps["pri
     await p.store.refresh();
     reply.code(201);
     return { ...ptr, ruleCount: parsed.value.length };
+  });
+
+  // Rule simulation: re-price recent real carts under a DRAFT rule set and report what changes
+  // (money, which carts, which rules, engine time) before anyone publishes it. Nothing is stored.
+  app.post("/rulesets/simulate", async (req, reply) => {
+    const body = SimulateSchema.safeParse(req.body);
+    if (!body.success) {
+      reply.code(422);
+      return { errors: formatIssues(body.error.issues) };
+    }
+    const parsed = parseRuleSet(body.data.rules);
+    if (!parsed.ok) {
+      reply.code(422);
+      return { valid: false, errors: parsed.errors };
+    }
+    const live = p.store.current();
+    const samples = await p.quotes.recent(body.data.sample);
+    return simulate(samples, {
+      draft: compileRuleSet(parsed.value),
+      draftRuleIds: parsed.value.map((r) => r.id),
+      baseline: body.data.baseline === "active" && live ? { kind: "active", version: live.version, compiled: live.compiled } : { kind: "recorded" },
+      engineBudgetMs: ENGINE_BUDGET_MS,
+    });
   });
 
   app.get("/rulesets/active", async (_req, reply) => {

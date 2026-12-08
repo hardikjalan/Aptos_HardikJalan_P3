@@ -42,7 +42,10 @@ export function generateRules(seed = 1, n = 500, opts: { conditions?: boolean; p
   const r = rng(seed);
   const { categories: CATEGORIES, skus: SKUS } = catalogue(opts.profile);
   const target = () => (r.next() < 0.5 ? { skus: [r.pick(SKUS).sku, r.pick(SKUS).sku] } : { categories: [r.pick(CATEGORIES)] });
-  const discount = () => (r.next() < 0.6 ? { kind: "percent", bps: r.int(500, 4000) } : { kind: "fixed", amount: r.int(50, 800) });
+  const discount = () => (r.next() < 0.6 ? { kind: "percent", bps: r.int(500, 3000) } : { kind: "fixed", amount: r.int(50, 600) });
+  // Order-level discounts are smaller and rarely stack: several stacked 40% order discounts
+  // made every generated cart free, which no shop would publish (the simulation report caught it).
+  const orderDiscount = () => (r.next() < 0.6 ? { kind: "percent", bps: r.int(300, 1500) } : { kind: "fixed", amount: r.int(100, 2000) });
   const group = () => (r.next() < 0.3 ? { exclusivityGroup: `g${r.int(0, 15)}` } : {});
   const conditions = () => {
     if (!opts.conditions || r.next() >= 0.1) return {};
@@ -57,8 +60,8 @@ export function generateRules(seed = 1, n = 500, opts: { conditions?: boolean; p
     const base = { id: `R${i}`, priority: r.int(0, 3), ...group(), ...conditions() };
     if (x < 0.55) return { ...base, type: "item_discount", target: target(), discount: discount(), stackable: r.next() < 0.1 };
     if (x < 0.75) return { ...base, type: "buy_x_get_y", buy: { target: target(), qty: r.int(1, 3) }, get: { target: target(), qty: 1 } };
-    if (x < 0.92) return { ...base, type: "bundle", items: [{ target: target(), qty: 1 }, { target: target(), qty: r.int(1, 2) }], price: r.int(500, 3000) };
-    return { ...base, type: "order_threshold", minSubtotal: r.int(0, 40_000), discount: discount(), stackable: r.next() < 0.3 };
+    if (x < 0.97) return { ...base, type: "bundle", items: [{ target: target(), qty: 1 }, { target: target(), qty: r.int(1, 2) }], price: r.int(3500, 9000) }; // 2–3 units averaging ~25.50 each: a modest deal, sometimes none
+    return { ...base, type: "order_threshold", minSubtotal: r.int(0, 40_000), discount: orderDiscount(), stackable: r.next() < 0.15 };
   });
 }
 

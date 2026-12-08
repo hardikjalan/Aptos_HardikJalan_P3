@@ -78,13 +78,22 @@ export class QuoteService {
     timings.engine = performance.now() - t0;
     const quote: StoredQuote = { id: randomUUID(), version: snap.version, cart, context, result, replicaId: this.deps.replicaId };
     const t1 = performance.now();
-    await this.deps.quotes.insert(quote);
+    try {
+      await this.deps.quotes.insert(quote);
+    } catch (err) {
+      // Fail closed: a quote we could not store cannot be redeemed or replayed, so do not hand it out.
+      throw new ServiceUnavailable("quote_store_unavailable", (err as Error).message);
+    }
     timings.store = performance.now() - t1;
     return { quoteId: quote.id, pricedAt, ...result };
   }
 
   async get(id: string): Promise<StoredQuote | null> {
     return this.deps.quotes.get(id);
+  }
+
+  recent(limit: number): Promise<StoredQuote[]> {
+    return this.deps.quotes.recent(limit);
   }
 
   async replay(id: string): Promise<ReplayResponse | null> {

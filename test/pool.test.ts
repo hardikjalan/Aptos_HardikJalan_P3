@@ -32,4 +32,21 @@ describe("EnginePool (worker threads)", () => {
     // Rules are fetched only when a worker meets a version it does not hold (≤ 4 cached each).
     expect(fetched).toBeLessThanOrEqual(2 * 2 * GOLDEN.length);
   });
+
+  it("a crashed worker fails only its in-flight calls; the pool replaces it and carries on", async () => {
+    const crashy = new EnginePool(1, async (v) => versions.get(v)!);
+    try {
+      const c = GOLDEN[0]!;
+      expect((await crashy.price(1, c.cart, contextFor(c))).version).toBe(1);
+      const inflight = crashy.price(1, c.cart, contextFor(c));
+      // Kill the only worker under the call (stands in for an OOM or a native crash).
+      await (crashy as unknown as { slots: { worker: { terminate(): Promise<number> } }[] }).slots[0]!.worker.terminate();
+      await expect(inflight).rejects.toThrow(/exited/);
+      // The replacement knows no versions; the pool re-sends the rules and prices normally.
+      const again = await crashy.price(1, c.cart, contextFor(c));
+      expect(JSON.stringify(again)).toBe(JSON.stringify(priceCart(compileRuleSet(versions.get(1)!, 1), c.cart, contextFor(c))));
+    } finally {
+      await crashy.close();
+    }
+  });
 });

@@ -92,4 +92,11 @@ ALTER TABLE orders ADD COLUMN claim_rule_ids text[] NOT NULL DEFAULT '{}';
 CREATE INDEX offer_claims_order ON offer_claims (order_id);
 `,
   },
+  {
+    id: "003_simulation",
+    sql: `
+-- Rule simulation samples the most recent quotes.
+CREATE INDEX quotes_recent ON quotes (priced_at DESC);
+`,
+  },
 ];
