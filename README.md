@@ -1,1 +1,59 @@
-# Aptos_HardikJalan_P3
+# Aptos P3 — Promotion & Pricing Engine
+
+Prices a cart against marketing-published promotion rules and returns the **lowest valid total**, an **explanation trace**, and **exact line-level discount allocations**. Rule sets are versioned so any past quote can be replayed.
+
+Design: [docs/DESIGN.md](docs/DESIGN.md)
+
+## Status
+
+| Stage | Scope | State |
+|---|---|---|
+| 1 | Skeleton, Docker, design v1 | ✅ |
+| 2 | Rule model, money, exact-sum spread | ⏳ |
+| 3 | Best-price branch-and-bound + trace | ⏳ |
+| 4 | All rule types + 40-cart golden pack | ⏳ |
+| 5 | Versioning, atomic publish, replay | ⏳ |
+| 6 | Redemption + once-per-30-days across 2 replicas | ⏳ |
+| 7 | Harness: load (p95) + invariant checker | ⏳ |
+| 8 | Rule simulation + failure hardening | ⏳ |
+| 9 | Final docs + packaging | ⏳ |
+
+## Run it
+
+Prerequisites: Docker Desktop (Compose v2).
+
+```bash
+docker compose up --build
+```
+
+- App: http://localhost:8080 (`GET /health` → `{"status":"ok","db":"up"}`)
+- Postgres: `localhost:55432` (user/password/db: `pricing`) — exposed for the harness.
+
+Stop with `Ctrl+C`, or `docker compose down` (add `-v` to wipe the database).
+
+## Develop / test locally
+
+Requires Node 22+.
+
+```bash
+npm install
+npm test          # unit tests (no database needed)
+npm run build     # type-check + compile
+```
+
+## Repository layout
+
+```
+src/        application code (HTTP, pricing engine, persistence)
+test/       automated tests (vitest)
+harness/    data generator, golden carts, load script, invariant checker — kept apart from the app
+docs/       design document
+```
+
+## Known limits
+
+_Filled in as stages land — see the design doc §7._
+
+## With another week
+
+_Filled in at the end._
