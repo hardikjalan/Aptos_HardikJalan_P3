@@ -9,7 +9,7 @@ Design: [docs/DESIGN.md](docs/DESIGN.md)
 | Stage | Scope | State |
 |---|---|---|
 | 1 | Skeleton, Docker, design v1 | ✅ |
-| 2 | Rule model, money, exact-sum spread | ⏳ |
+| 2 | Rule model, money, exact-sum spread | ✅ |
 | 3 | Best-price branch-and-bound + trace | ⏳ |
 | 4 | All rule types + 40-cart golden pack | ⏳ |
 | 5 | Versioning, atomic publish, replay | ⏳ |
@@ -30,6 +30,27 @@ docker compose up --build
 - Postgres: `localhost:55432` (user/password/db: `pricing`) — exposed for the harness.
 
 Stop with `Ctrl+C`, or `docker compose down` (add `-v` to wipe the database).
+
+## API (so far)
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/health` | 200 if the replica can reach Postgres, else 503 |
+| POST | `/rulesets/validate` | Body: JSON array of rules. 200 `{valid:true}` or 422 with `path: message` errors |
+
+Example rule set (all money in minor units, percentages in basis points):
+
+```json
+[
+  { "id": "Y", "type": "item_discount", "target": { "categories": ["shirts"] }, "discount": { "kind": "percent", "bps": 4000 } },
+  { "id": "X", "type": "buy_x_get_y", "buy": { "target": { "categories": ["shirts"] }, "qty": 2 }, "get": { "target": { "skus": ["cap"] }, "qty": 1 } },
+  { "id": "SPEND50", "type": "order_threshold", "minSubtotal": 5000, "discount": { "kind": "fixed", "amount": 500 }, "conditions": { "oncePerDays": 30 } }
+]
+```
+
+```bash
+curl -X POST localhost:8080/rulesets/validate -H "content-type: application/json" -d @rules.json
+```
 
 ## Develop / test locally
 

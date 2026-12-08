@@ -1,4 +1,5 @@
 import Fastify, { type FastifyInstance } from "fastify";
+import { parseRuleSet } from "./domain/rules.js";
 
 /** What the HTTP layer needs from the outside world. Injected so tests run without Postgres. */
 export interface AppDeps {
@@ -24,6 +25,16 @@ export function buildApp(deps: AppDeps): FastifyInstance {
       reply.code(503);
       return { status: "degraded", replica: deps.replicaId, db: "down", error: (err as Error).message };
     }
+  });
+
+  // Lets marketing check a draft rule set before publishing it. Body: a JSON array of rules.
+  app.post("/rulesets/validate", async (req, reply) => {
+    const result = parseRuleSet(req.body);
+    if (!result.ok) {
+      reply.code(422);
+      return { valid: false, errors: result.errors };
+    }
+    return { valid: true, ruleCount: result.value.length };
   });
 
   return app;

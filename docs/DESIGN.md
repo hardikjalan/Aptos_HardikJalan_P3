@@ -23,6 +23,22 @@
 - **Tie-break** on equal totals: higher sum of priorities, then lexicographically smaller sorted list of rule IDs, then smaller unit IDs. Deterministic by construction, not by luck.
 - Customer facts (visit count, open claims) are read with **one indexed lookup** per quote; rule evaluation itself never touches the DB. *(Open question — see §7.)*
 
+### Rule JSON (built in Stage 2 — `src/domain/rules.ts`)
+Four rule *types* plus *conditions* that attach to any type:
+
+| `type` | Shape | Saving |
+|---|---|---|
+| `item_discount` | `target {skus?, categories?}`, `discount {percent bps \| fixed amount}` | per unit; fixed capped at unit price |
+| `buy_x_get_y` | `buy {target, qty}`, `get {target, qty}` | cheapest `get.qty` units of each application free |
+| `bundle` | `items [{target, qty}]`, `price` | Σ unit prices − bundle price (only if > 0) |
+| `order_threshold` | `minSubtotal`, `discount` | on post-unit-discount subtotal, spread to lines |
+
+Common fields: `id`, `priority` (default 0), `exclusivityGroup?`, `stackable` (default false), `conditions {nthVisitInMonth?, oncePerDays?, validFrom?, validTo?, branches?}`.
+Validation is **strict** (unknown keys rejected — a typo must not silently change prices) and returns `path: message` errors; `POST /rulesets/validate` exposes it to marketing.
+
+### Spread guarantees (built in Stage 2 — `src/domain/spread.ts`, property-tested)
+For `spreadExact(total, weights)`: Σ parts = total exactly; parts ≥ 0; |part − exact share| < 1; if total ≤ Σ weights then part ≤ weight (a line is never discounted below zero). BigInt internally, because `total × weight` can pass 2⁵³. Refund for a returned line = gross − unit discount − its order-discount share.
+
 ## 3. Components *(planned final shape; Stage 1 has one replica + Postgres)*
 
 ```
