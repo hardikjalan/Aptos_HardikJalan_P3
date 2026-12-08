@@ -18,6 +18,13 @@ export interface QuoteResponse extends PriceResult {
   pricedAt: string;
 }
 
+/** Where a quote's time went (ms), for the Server-Timing header and the load harness. */
+export interface QuoteTimings {
+  facts?: number;
+  engine?: number;
+  store?: number;
+}
+
 export interface ReplayResponse {
   quoteId: string;
   version: number;
@@ -41,10 +48,12 @@ export class QuoteService {
       facts: CustomerFactsRepo;
       replicaId: string;
       now: () => Date;
+      /** Where the engine runs. Default: in-process. The server passes the worker pool. */
+      pricer?: (version: number, cart: Cart, ctx: PricingContext) => Promise<PriceResult>;
     },
   ) {}
 
-  async create(cart: Cart): Promise<QuoteResponse> {
+  async create(cart: Cart, timings: QuoteTimings = {}): Promise<QuoteResponse> {
     // Grab the reference ONCE: everything below prices against this version, even if a
     // publish swaps the store while we await the customer facts.
     const snap = this.deps.store.current();
@@ -54,15 +63,23 @@ export class QuoteService {
     let customer: PricingContext["customer"];
     if (cart.customerId) {
       try {
+        const t = performance.now();
         customer = await this.deps.facts.get(cart.customerId, pricedAt);
+        timings.facts = performance.now() - t;
       } catch (err) {
         throw new ServiceUnavailable("customer_facts_unavailable", (err as Error).message);
       }
     }
     const context: PricingContext = { pricedAt, ...(cart.branchId ? { branchId: cart.branchId } : {}), ...(customer ? { customer } : {}) };
-    const result = priceCart(snap.compiled, cart, context);
+    const t0 = performance.now();
+    const result = this.deps.pricer
+      ? await this.deps.pricer(snap.version, cart, context)
+      : priceCart(snap.compiled, cart, context);
+    timings.engine = performance.now() - t0;
     const quote: StoredQuote = { id: randomUUID(), version: snap.version, cart, context, result, replicaId: this.deps.replicaId };
+    const t1 = performance.now();
     await this.deps.quotes.insert(quote);
+    timings.store = performance.now() - t1;
     return { quoteId: quote.id, pricedAt, ...result };
   }
 

@@ -6,7 +6,7 @@ import { parseRuleSet } from "./domain/rules.js";
 import { compileRuleSet } from "./engine/compile.js";
 import { PricingContextSchema } from "./engine/context.js";
 import { priceCart } from "./engine/price.js";
-import { ServiceUnavailable, type QuoteService } from "./quotes/service.js";
+import { ServiceUnavailable, type QuoteService, type QuoteTimings } from "./quotes/service.js";
 import type { OrderService } from "./orders/service.js";
 import type { RuleSetRepo } from "./rulesets/repo.js";
 import type { SnapshotStore } from "./rulesets/snapshot-store.js";
@@ -162,8 +162,16 @@ function registerPricingRoutes(app: FastifyInstance, p: NonNullable<AppDeps["pri
       reply.code(422);
       return { errors: formatIssues(parsed.error.issues) };
     }
+    const timings: QuoteTimings = {};
+    const quote = await p.quotes.create(parsed.data.cart, timings);
+    reply.header(
+      "server-timing",
+      Object.entries(timings)
+        .map(([k, v]) => `${k};dur=${v.toFixed(2)}`)
+        .join(", "),
+    );
     reply.code(201);
-    return p.quotes.create(parsed.data.cart);
+    return quote;
   });
 
   app.get<{ Params: { id: string } }>("/quotes/:id", async (req, reply) => {

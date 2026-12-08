@@ -14,7 +14,7 @@ Design: [docs/DESIGN.md](docs/DESIGN.md)
 | 4 | All rule types + 40-cart golden pack | ✅ |
 | 5 | Versioning, atomic publish, replay | ✅ |
 | 6 | Redemption + once-per-30-days across 2 replicas | ✅ |
-| 7 | Harness: load (p95) + invariant checker | ⏳ |
+| 7 | Harness: load (p95) + invariant checker | ✅ (200 rps target not met on this laptop, see Performance) |
 | 8 | Rule simulation + failure hardening | ⏳ |
 | 9 | Final docs + packaging | ⏳ |
 
@@ -114,7 +114,7 @@ npx tsx harness/golden/run.ts --url http://localhost:8080   # through the runnin
 
 Prints expected / engine / greedy per cart, e.g. `G15  3400  3400  4000✗  ok  spec: buy-2-get-cap vs 40% off shirts`, and exits non-zero on any mismatch. The same checks run in `npm test`, plus each cart priced 1000× (greedy-trap carts) or 50× (others) must give byte-identical JSON.
 
-Engine micro-benchmark (no HTTP/DB): `npm run bench:engine -- [carts] [seed]`.
+Engine micro-benchmark (no HTTP/DB): `npm run bench:engine -- [carts] [seed] [harsh|realistic]`.
 
 Example rule set (all money in minor units, percentages in basis points):
 
@@ -129,6 +129,27 @@ Example rule set (all money in minor units, percentages in basis points):
 ```bash
 curl -X POST localhost:8080/rulesets/validate -H "content-type: application/json" -d @rules.json
 ```
+
+## Performance (measured, not assumed)
+
+Laptop: 4-core Intel i5-1035G1 (1.0 GHz base), Docker Desktop on Windows, everything (VM, Postgres, nginx, 2 replicas, load client) on the same machine. Full tool list in [harness/README.md](harness/README.md).
+
+| What | Result |
+|---|---|
+| Engine only, 500 rules, 30-line carts, harsh catalogue (~300 relevant rules/cart) | p50 ~13 ms, p95 ~23 ms, 0 truncated (16 rule sets) |
+| Engine only, realistic catalogue | p50 ~5 ms, p95 ~17 ms |
+| HTTP, nginx → 2 replicas × 3 engine threads, 60 rps | p95 43–71 ms, 0 errors |
+| HTTP, 100 rps | p95 ~100 ms |
+| HTTP, 200 rps | **saturated: target not met on this machine** |
+| Cost per quote | ~12–17 ms app CPU + ~4 ms Postgres → 200 rps needs ~4 dedicated cores |
+| Invariants after race + load with a publish every 5 s | all hold on 2,379 quotes / 6 versions; 200/200 replays match; worst replica lag 31 ms |
+
+```bash
+npm run load -- --rps 200 --duration 60 [--profile harsh] [--publish-every 5]
+npm run invariants
+```
+
+What profiling changed (details in the design doc §1a): order-level savings computed in closed form (8× faster engine), a tighter bound for chained stackable discounts, a seed pass that finds cart-wide spend discounts early, the engine moved into worker threads, and quote inserts no longer wait on WAL flush.
 
 ## Develop / test locally
 
@@ -153,6 +174,9 @@ docs/       design document
 
 ## Known limits
 
+- **200 rps at p95 < 50 ms is not reached on the development laptop** (knee ~60–80 rps). By the measured cost per quote it needs about twice the CPU; scale with `ENGINE_WORKERS` and replicas.
+- On rare rule sets where dozens of rules crowd into a few exclusivity groups, the search cannot prove optimality within its 50,000-node budget; it returns the best found and sets `trace.search.truncated: true` (seen on 1 of 10 random stress rule sets).
+- Quote inserts are asynchronously committed: a Postgres crash can lose the last few hundred ms of quotes (orders and claims are fully durable).
 - Replicas follow a publish within NOTIFY latency (sub-second); if a NOTIFY is lost, within the 2 s poll. During that window another replica can still quote the previous version (each quote records which).
 - Publishes take effect immediately; there are no scheduled publishes (use `validFrom` in rules).
 - Quotes are kept forever.

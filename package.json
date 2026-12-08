@@ -15,7 +15,10 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "golden": "tsx harness/golden/run.ts",
     "bench:engine": "tsx harness/bench-engine.ts",
-    "race": "tsx harness/redeem-race.ts"
+    "race": "tsx harness/redeem-race.ts",
+    "generate": "tsx harness/generate.ts",
+    "load": "tsx harness/load.ts",
+    "invariants": "tsx harness/invariants.ts"
   },
   "engines": {
     "node": ">=22"

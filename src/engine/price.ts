@@ -58,7 +58,8 @@ export interface PriceResult {
   };
 }
 
-export const DEFAULT_NODE_BUDGET = 200_000;
+/** Safety valve, sized for latency: ~5–10 µs per node → a worst case of a few hundred ms, so one pathological cart cannot stall a replica. Hitting it sets trace.search.truncated. */
+export const DEFAULT_NODE_BUDGET = 50_000;
 
 /**
  * Price a cart against ONE compiled rule-set snapshot. Pure: no I/O, no clock, no

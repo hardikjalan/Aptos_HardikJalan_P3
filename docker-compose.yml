@@ -11,6 +11,7 @@ x-app: &app
     RULESET_POLL_MS: "2000" # fallback if a NOTIFY is missed
     RESERVATION_TTL_SEC: "900" # unconfirmed orders hold their offers this long
     QUOTE_TTL_SEC: "1800"
+    ENGINE_WORKERS: "3" # engine threads per replica (2 replicas × 3 + 2 main threads ≈ 8 cores)
   depends_on:
     postgres:
       condition: service_healthy

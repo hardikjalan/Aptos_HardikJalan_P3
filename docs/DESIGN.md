@@ -22,9 +22,30 @@
 
 **Why the tie-break is exact:** leaves are visited in canonical order; a leaf replaces the incumbent only if *strictly* better; a cut removes only subtrees that cannot be strictly better and that come *after* the incumbent. So the first minimum-total leaf in canonical order is returned — and equal-total branches are pruned, not explored.
 
-**Cost and safety valve:** worst case is exponential (weighted set packing). Guard rails: candidate cap per multi-unit rule (2,000 combos) and a **deterministic node budget** (200,000; a counter, never wall-clock, so the same cart always gets the same answer). Hitting either sets `trace.search.truncated = true` and returns the best found. Correctness is checked against an exhaustive brute-force solver on 400 random adversarial instances per test run.
+**Cost and safety valve:** worst case is exponential (weighted set packing). Guard rails: candidate cap per multi-unit rule (2,000 combos) and a **deterministic node budget** (50,000; a counter, never wall-clock, so the same cart always gets the same answer; sized so one bad cart costs a few hundred ms, not seconds). Hitting either sets `trace.search.truncated = true` and returns the best found. Correctness is checked against an exhaustive brute-force solver on 400 random adversarial instances per test run.
 
-**Measured (Stage 3, engine only, one core):** 500 rules, 30-line carts, a harsh generator where ~300 rules are relevant per cart: p95 25–36 ms, max ~55 ms, 0 truncated. HTTP + 2 replicas measured in Stage 7.
+**Three speed-ups found by profiling under load (each exact; all tests unchanged):**
+1. *Order savings in closed form.* 69% of engine time went to rebuilding order-rule combinations at every node just to read one number. The capped total is simply `min(base, best option + ungrouped stackables + best per group)`; picks are built only for a new incumbent. Property-tested equal to the reference on 2,000 cases. 8× faster.
+2. *Chained stackable bound.* The bound added each remaining stackable at the current price, overstating chained discounts. The chain of all of them is still an upper bound (each discount maps a price to a lower one, monotonically) and equals the include-everything leaf, so whole subtrees now close.
+3. *Seed incumbent.* When order rules sit in exclusivity groups, depth-first order hands those groups to unit deals first and found a cart-wide spend discount (sometimes worth the whole cart) only after a huge detour. A 200-node first pass that keeps those groups free for the order level gives a strong incumbent. It prunes only *strictly worse* subtrees until a canonical leaf of equal value replaces it, so the tie-break is unchanged.
+
+**Measured, engine only, one thread** (this laptop: 4-core i5-1035G1, 1.0 GHz base; 500 rules, 30-line carts). Harsh catalogue (~300 relevant rules per cart), 8 random rule sets × 2 variants: p50 ~13 ms, p95 ~23 ms, 0 truncated. Realistic catalogue (3,000 SKUs, 120 categories): p50 ~5 ms, p95 ~17 ms.
+
+**Known pathology:** 1 of 10 random harsh rule sets (seed 9: dozens of rules crowded into a few exclusivity groups) cannot be *proven* optimal within the budget. About 90% of its carts truncate; against a 400k-node search, 21–27 of 30 carts get the same total. I tried two tighter bounds (group-aware, attribution-based). Both were valid, but neither closed the gap and both cost 50% on normal carts, so I reverted them. Next: a real relaxation (LP / Lagrangian on group constraints), and a publish-time check that warns marketing when a draft rule set makes pricing slow.
+
+**Through HTTP** (nginx → 2 replicas × 3 engine threads → Postgres; same laptop; load client inside the Docker network; realistic profile, open loop):
+
+| Rate | p95 | Errors |
+|---|---|---|
+| 60 rps | 43–71 ms (noisy) | 0 |
+| 100 rps | ~100 ms | |
+| 200 rps | saturated | |
+
+A quote costs ~12–17 ms of app CPU plus ~4 ms of Postgres, so 200 rps needs ~4 dedicated cores for the service. This 4-core ultrabook also runs the Docker VM, Postgres and the load generator. **The 200 rps / p95 < 50 ms target is not met on this machine.** By the capacity model it needs about twice this CPU (or more replicas / `ENGINE_WORKERS`). I state that rather than tune the benchmark until it passes.
+
+**Two infrastructure fixes from the load test:**
+- *Engine worker pool.* The engine runs in a **worker-thread pool** per replica (`ENGINE_WORKERS`, 3 in compose), so the main thread keeps HTTP and Postgres responsive. A quote still sends its one chosen version to the worker; workers compile and cache versions, and results are tested byte-identical.
+- *Async commit for quotes.* Quote inserts use `SET LOCAL synchronous_commit = off`: every insert was waiting on the WAL flush (`WALSync`) on Docker's disk. A Postgres crash can lose the last few hundred ms of quotes, which costs a 404 at redeem and a re-quote. Orders and claims stay fully durable.
 
 ## 2. Assumptions (to be confirmed / defended)
 - Money is integer **minor units** everywhere; percentages are **basis points** (1500 = 15%). Per-unit percent saving = `round_half_up(price × bp / 10000)`.
@@ -129,11 +150,13 @@ Migrations are TypeScript strings compiled into the app, applied at start-up und
 - **Random adversarial instances:** 400 per test run, B&B must equal brute force.
 - **Determinism:** each golden cart priced 1000× (traps) / 50× (others) → byte-identical JSON.
 - **Money invariants on every quote:** Σ line nets = total, Σ order shares = order discount, Σ applied savings = total discount.
+- **Invariant checker over the live system** (`harness/invariants.ts`, after load + race): money adds up on every stored quote, one published version per quote, 200 random replays through nginx, once-per-N-days never doubled, order total = quote total. Last run: 2,379 quotes across 6 versions published every 5 s under load: all hold; worst replica lag 31 ms.
 - **Versions against real Postgres** (`npm run test:db`): 200 quotes on 2 replicas while 5 versions are published; each quote's total equals exactly what its own version gives (no mixing) and all 200 replays match.
 
 ## 7. Deliberately left out / open
 - Multi-currency, taxes, branch-specific price lists (rules may filter by branch; prices come in the cart).
 - A rule-authoring UI — rules are JSON over the API.
+- **Replay across engine releases:** replay re-runs today's engine on stored inputs. An engine change that alters a result (e.g. a different node budget for a truncated quote) shows up as `match: false` with the differing paths, which is the intended alarm. Storing an engine version per quote, and keeping old engines runnable, would make replay exact across releases too.
 - **Nth-visit is checked at quote time only.** Two orders by the same customer confirmed at the same moment could both be "visit 3". Fix if needed: treat the Nth-visit reward as a claim keyed (customer, rule, month), using the same conditional upsert.
 - **Decided:** the per-quote customer-facts read stays (one indexed round trip, 2 s timeout, only when the cart has a customer). Trusting facts sent by the caller would let a client claim "first visit" every time; caching them would make once-per-30-days wrong right after a redemption. Rule evaluation itself never touches the DB.
 - Quote retention/expiry: quotes are kept forever; a real system would archive them after the return window.

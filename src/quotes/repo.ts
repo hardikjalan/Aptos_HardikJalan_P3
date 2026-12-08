@@ -23,22 +23,41 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export class PgQuoteRepo implements QuoteRepo {
   constructor(private readonly pool: pg.Pool) {}
 
+  /**
+   * The insert does not wait for the WAL flush (synchronous_commit = off, this transaction
+   * only). Postgres still never corrupts or half-writes it; the risk is losing the last few
+   * hundred ms of quotes if Postgres itself crashes. A lost quote costs a 404 at redeem and a
+   * re-quote, nothing more: no money moves and no offer is claimed at quote time. Orders and
+   * offer claims keep full durability. Measured on Docker Desktop: every quote insert was
+   * waiting on WALSync/WALWrite, which capped the whole service well below 200 rps.
+   */
   async insert(q: StoredQuote): Promise<void> {
-    await this.pool.query(
-      `INSERT INTO quotes (id, version, priced_at, customer_id, cart, context, result, total, replica_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-      [
-        q.id,
-        q.version,
-        q.context.pricedAt,
-        q.cart.customerId ?? null,
-        JSON.stringify(q.cart),
-        JSON.stringify(q.context),
-        JSON.stringify(q.result),
-        q.result.total,
-        q.replicaId,
-      ],
-    );
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL synchronous_commit = off");
+      await client.query(
+        `INSERT INTO quotes (id, version, priced_at, customer_id, cart, context, result, total, replica_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [
+          q.id,
+          q.version,
+          q.context.pricedAt,
+          q.cart.customerId ?? null,
+          JSON.stringify(q.cart),
+          JSON.stringify(q.context),
+          JSON.stringify(q.result),
+          q.result.total,
+          q.replicaId,
+        ],
+      );
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   async get(id: string): Promise<StoredQuote | null> {

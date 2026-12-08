@@ -10,6 +10,8 @@ export interface Config {
   reservationTtlSec: number;
   /** Quotes older than this cannot be redeemed. */
   quoteTtlSec: number;
+  /** Engine worker threads per replica; 0 = price on the main thread. */
+  engineWorkers: number;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -22,5 +24,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     rulesetPollMs: Number(env.RULESET_POLL_MS ?? 2000),
     reservationTtlSec: Number(env.RESERVATION_TTL_SEC ?? 900),
     quoteTtlSec: Number(env.QUOTE_TTL_SEC ?? 1800),
+    engineWorkers: Number(env.ENGINE_WORKERS ?? 0),
   };
 }

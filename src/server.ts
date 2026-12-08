@@ -3,6 +3,7 @@ import { buildApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import { PgCustomerFactsRepo } from "./customers/facts.js";
 import { migrate } from "./db/migrate.js";
+import { EnginePool } from "./engine/pool.js";
 import { OrderService } from "./orders/service.js";
 import { PgQuoteRepo } from "./quotes/repo.js";
 import { QuoteService } from "./quotes/service.js";
@@ -37,12 +38,21 @@ const ruleSets = new PgRuleSetRepo(pool);
 const store = new SnapshotStore(ruleSets, {
   onSwap: (from, to) => app.log.info({ from, to }, "rule set swapped"),
 });
+const engine =
+  config.engineWorkers > 0
+    ? new EnginePool(config.engineWorkers, async (v) => {
+        const stored = await ruleSets.get(v);
+        if (!stored) throw new Error(`rule set v${v} not found`);
+        return stored.rules;
+      })
+    : null;
 const quotes = new QuoteService({
   store,
   quotes: new PgQuoteRepo(pool),
   facts: new PgCustomerFactsRepo(pool),
   replicaId: config.replicaId,
   now: () => new Date(),
+  ...(engine ? { pricer: (v, cart, ctx) => engine.price(v, cart, ctx) } : {}),
 });
 
 const orders = new OrderService({
@@ -71,6 +81,7 @@ async function shutdown(signal: string): Promise<void> {
   app.log.info({ signal }, "shutting down");
   await app.close();
   await listener.stop();
+  await engine?.close();
   await pool.end();
   process.exit(0);
 }

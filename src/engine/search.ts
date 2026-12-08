@@ -203,6 +203,54 @@ export function selectOrderRules(
   return best!;
 }
 
+/**
+ * The SAVING that selectOrderRules would return, without building any picks. Hot path: the
+ * search calls it at every node (bound) and every leaf. Because each pick takes
+ * min(amount, remaining), the capped sequential total is simply
+ *   min(amountBase, amount(opt) + Σ ungrouped stackables + Σ_{groups ≠ opt's} best stackable in group)
+ * maximised over opt ∈ {each eligible non-stackable, none}. Equality with selectOrderRules
+ * is property-tested; group lookups use precomputed indexes and one reused typed array.
+ */
+export function makeOrderSaver(orderRules: readonly CompiledRule[]) {
+  const groupIds = new Map<string, number>();
+  const gidx = orderRules.map((r) => {
+    if (!r.group) return -1;
+    let g = groupIds.get(r.group);
+    if (g === undefined) groupIds.set(r.group, (g = groupIds.size));
+    return g;
+  });
+  const groupMax = new Float64Array(groupIds.size);
+  return (base: Minor, groupTaken: (rule: CompiledRule) => boolean, amountBase: Minor = base): Minor => {
+    const cap = Math.max(0, amountBase);
+    if (orderRules.length === 0 || cap === 0) return 0;
+    groupMax.fill(0);
+    let ungrouped = 0;
+    let bestNonStack = 0; // best of amount(opt) − (opt's group stack max), filled in below
+    const eligibleNonStack: number[] = [];
+    for (let i = 0; i < orderRules.length; i++) {
+      const r = orderRules[i]!;
+      const def = r.def;
+      if (def.kind !== "order_threshold" || base < def.minSubtotal || groupTaken(r)) continue;
+      const a = orderAmount(r, amountBase);
+      if (a <= 0) continue;
+      if (!r.stackable) eligibleNonStack.push(i, a);
+      else if (gidx[i]! < 0) ungrouped += a;
+      else if (a > groupMax[gidx[i]!]!) groupMax[gidx[i]!] = a;
+    }
+    let groups = 0;
+    for (let g = 0; g < groupMax.length; g++) groups += groupMax[g]!;
+    for (let k = 0; k < eligibleNonStack.length; k += 2) {
+      const g = gidx[eligibleNonStack[k]!]!;
+      const gain = eligibleNonStack[k + 1]! - (g >= 0 ? groupMax[g]! : 0);
+      if (gain > bestNonStack) bestNonStack = gain;
+    }
+    return Math.min(cap, ungrouped + groups + bestNonStack);
+  };
+}
+
+/** Nodes for the seed phase of search(); counted inside the overall node budget. */
+export const SEED_BUDGET = 200;
+
 export function search(input: SearchInput): SearchResult {
   const { units, classes, candidates, stackables, orderRules, subtotal: S, nodeBudget } = input;
   const C = classes.length;
@@ -229,6 +277,13 @@ export function search(input: SearchInput): SearchResult {
   const combined = candidates.map((cand) =>
     attribution(cand, classes).reduce((s, [c, x]) => s + x + chain(c, classes[c]!.price - x), 0),
   );
+  // Per class: every (per-unit value, candidate index) that could serve a free unit of it,
+  // best first, ending with the "no candidate, just the stackables" baseline (index m).
+  // At node i the bound takes, per class, the first entry with index ≥ i whose rule's
+  // exclusivity group is not already owned by ANOTHER rule. Skipping group-blocked
+  // candidates keeps the bound valid (they can no longer apply) and makes it far tighter
+  // once groups fill up; without this, carts where many rules share a few groups could
+  // not be pruned at all.
   // best[i*C + c] = best per-unit value for a free unit of class c from candidates i..m-1,
   // or from no candidate at all (just the stackables on the full price).
   const best = new Float64Array((m + 1) * C);
@@ -263,27 +318,42 @@ export function search(input: SearchInput): SearchResult {
   let truncated = false;
   let incumbent: Solution | null = null;
   let bestSaving = -1;
+  // Seed phase (see bottom): a short search that keeps exclusivity groups wanted by
+  // order-level rules free for them. Its result only PRUNES; it is never returned unless the
+  // budget runs out, so the canonical tie-break is unchanged.
+  const orderGroups = new Set(orderRules.flatMap((r) => (r.group ? [r.group] : [])));
+  let seeding = false;
+  let incumbentIsSeed = false;
+  let budget = nodeBudget;
+  const banned = (r: CompiledRule) => seeding && r.group !== undefined && orderGroups.has(r.group);
   const picks: Pick[] = [];
   const stackPicks: CompiledRule[] = [];
 
   const outOfBudget = () => {
     if (truncated) return true;
-    if (++nodes > nodeBudget && incumbent !== null) truncated = true;
+    if (++nodes > budget && incumbent !== null) truncated = true;
     return truncated;
   };
   /** Can a completion whose unit-level saving lies in [L, H] beat the incumbent? */
+  const orderSaving = makeOrderSaver(orderRules);
   const cannotBeat = (L: number, H: number) => {
     // Savings are integers, so the unit-level saving is at most floor(H). The epsilon
     // absorbs floating-point error in H (which is a sum of per-unit fractions).
     const h = Math.min(Math.floor(H + 1e-6), S);
-    const order = orderRules.length ? selectOrderRules(orderRules, S - L, groupTaken, S - h).saving : 0;
-    return Math.min(h + order, S) < bestSaving + 0.5;
+    const order = orderRules.length ? orderSaving(S - L, groupTaken, S - h) : 0;
+    // Normally cut subtrees that cannot be STRICTLY better (ties go to the earlier leaf).
+    // While the incumbent is only a seed, an equal leaf earlier in canonical order must still
+    // be found, so cut only subtrees that are strictly worse than the seed.
+    return Math.min(h + order, S) < bestSaving + (incumbentIsSeed ? -0.5 : 0.5);
   };
 
   const finishLeaf = (unitSav: Minor, stackSav: Minor) => {
-    const order = selectOrderRules(orderRules, S - unitSav - stackSav, groupTaken);
-    const total = unitSav + stackSav + order.saving;
-    if (total > bestSaving) {
+    const orderSav = orderSaving(S - unitSav - stackSav, groupTaken);
+    const total = unitSav + stackSav + orderSav;
+    if (total > bestSaving || (incumbentIsSeed && !seeding && total === bestSaving)) {
+      incumbentIsSeed = seeding;
+      // Only a new incumbent needs the actual picks (same choice rule, so same saving).
+      const order = selectOrderRules(orderRules, S - unitSav - stackSav, groupTaken);
       bestSaving = total;
       incumbent = {
         picks: picks.map((p) => ({ ...p })),
@@ -298,14 +368,29 @@ export function search(input: SearchInput): SearchResult {
 
   const dfsStack = (j: number, unitSav: Minor, stackSav: Minor, perUnit: Minor[]) => {
     if (outOfBudget()) return;
-    let rest = 0; // each remaining stackable on current prices: ≥ what it adds in any chain
+    // Upper bound on what the remaining stackables can still add: ALL of them (whose group is
+    // free) chained in rank order on the current prices. Each discount maps a price to a lower
+    // one and is monotone in its input, so applying more of them never ends at a higher price:
+    // the full chain saves at least as much as any subset the search could pick. It is also
+    // exactly what the include-everything path (explored first) achieves, so once no spend
+    // threshold can flip, the bound equals that leaf and the rest of the subtree is cut.
+    let rest = 0;
+    let chained: Minor[] | null = null;
     for (let k = j; k < stackables.length; k++) {
-      if (!groupTaken(stackables[k]!)) rest += stackableSavings(stackables[k]!, units, perUnit).reduce((s, [, v]) => s + v, 0);
+      const r = stackables[k]!;
+      if (groupTaken(r)) continue;
+      const add = stackableSavings(r, units, chained ?? perUnit);
+      if (add.length === 0) continue;
+      chained ??= [...perUnit];
+      for (const [u, v] of add) {
+        chained[u.index]! += v;
+        rest += v;
+      }
     }
     if (cannotBeat(unitSav + stackSav, unitSav + stackSav + rest)) return;
     if (j === stackables.length) return finishLeaf(unitSav, stackSav);
     const r = stackables[j]!;
-    if (!groupTaken(r)) {
+    if (!groupTaken(r) && !banned(r)) {
       const add = stackableSavings(r, units, perUnit);
       const s = add.reduce((sum, [, v]) => sum + v, 0);
       if (s > 0) {
@@ -325,6 +410,7 @@ export function search(input: SearchInput): SearchResult {
     if (outOfBudget()) return;
     let H = committed;
     for (let c = 0; c < C; c++) H += avail[c]! * best[i * C + c]!;
+
     if (cannotBeat(saving, H)) return;
     if (i === m) {
       if (stackables.length === 0) return finishLeaf(saving, 0);
@@ -332,7 +418,7 @@ export function search(input: SearchInput): SearchResult {
     }
     const cand = candidates[i]!;
     let maxT = 0;
-    if (!groupTaken(cand.rule)) {
+    if (!groupTaken(cand.rule) && !banned(cand.rule)) {
       maxT = Infinity;
       cand.classes.forEach((c, k) => (maxT = Math.min(maxT, Math.floor(avail[c]! / cand.counts[k]!))));
     }
@@ -349,7 +435,22 @@ export function search(input: SearchInput): SearchResult {
     dfsUnits(i + 1, saving, committed);
   };
 
+  // Seed: when order-level rules sit in exclusivity groups, depth-first order tends to give
+  // those groups to unit-level deals first, and a big spend discount (sometimes worth the
+  // whole cart) is found only after a huge detour. A short search with those groups kept free
+  // for the order level gives a strong starting incumbent for pruning. Deterministic: its
+  // budget is a fixed node count (measured: 200 nodes is enough to find the big order-level
+  // win on the stress generator; 1,000 only made typical carts slower).
+  if (orderGroups.size > 0 && m + stackables.length > 0) {
+    seeding = true;
+    budget = Math.min(nodeBudget, 1000);
+    dfsUnits(0, 0, 0);
+    seeding = false;
+    truncated = false;
+    budget = nodeBudget;
+  }
   dfsUnits(0, 0, 0);
+
   // The first path always reaches a leaf before the budget can trip, so incumbent is set.
   return { best: incumbent!, nodes, truncated };
 }

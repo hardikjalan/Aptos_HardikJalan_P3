@@ -5,3 +5,5 @@ coverage/
 .env
 # personal interview-prep notes, not part of the submission
 _prep/
+harness/data/
+harness/results/
