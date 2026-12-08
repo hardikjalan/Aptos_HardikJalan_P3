@@ -20,6 +20,7 @@ services:
     environment:
       DATABASE_URL: postgres://pricing:pricing@postgres:5432/pricing
       REPLICA_ID: app-1
+      RULESET_POLL_MS: "2000" # fallback if a NOTIFY is missed
       PORT: "3000"
     ports:
       - "8080:3000"

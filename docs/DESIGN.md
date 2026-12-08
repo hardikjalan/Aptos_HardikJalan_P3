@@ -1,6 +1,6 @@
 # P3 — Promotion & Pricing Engine: Design
 
-> Status: **v1, written before engine code.** Sections marked *(planned)* describe what later stages build; this doc is updated each stage so the diagram always matches what exists.
+> Status: engine, golden pack, versioning and replay are built. Sections marked *(planned)* describe what later stages build; this doc is updated each stage so the diagram always matches what exists.
 
 ## 1. The hard core (named up front)
 
@@ -37,7 +37,8 @@
 - **Tie-break** on equal totals: the *canonically first* solution — rules ranked by priority desc, then id asc, and each candidate used as many times as possible in that order. So a higher-priority rule beats a lower one, then a lower id beats a higher one (spec example). Deterministic by construction (proof in §1a), not by luck.
 - **Stackable** is allowed only for `item_discount` and `order_threshold` (stacking "free item" or bundle-price deals has no clear meaning). A stackable item discount applies to the *already discounted* unit price.
 - **buy X get Y, "cheapest free"** is judged inside each application; the engine chooses how to group units into applications so the customer gets the lowest valid total.
-- Customer facts (visit count, open claims) are read with **one indexed lookup** per quote; rule evaluation itself never touches the DB. *(Open question — see §7.)*
+- Customer facts (visit count, open claims) are read with **one indexed round trip** per quote (2 s statement timeout), *before* the engine runs; rule evaluation never touches the DB. Facts are stored on the quote, so replay never re-reads them.
+- Visits count **confirmed** orders in the UTC calendar month before the quote time; pending or abandoned orders do not count.
 
 ### Rule JSON (built in Stage 2 — `src/domain/rules.ts`)
 Four rule *types* plus *conditions* that attach to any type:
@@ -55,7 +56,7 @@ Validation is **strict** (unknown keys rejected — a typo must not silently cha
 ### Spread guarantees (built in Stage 2 — `src/domain/spread.ts`, property-tested)
 For `spreadExact(total, weights)`: Σ parts = total exactly; parts ≥ 0; |part − exact share| < 1; if total ≤ Σ weights then part ≤ weight (a line is never discounted below zero). BigInt internally, because `total × weight` can pass 2⁵³. Refund for a returned line = gross − unit discount − its order-discount share.
 
-## 3. Components *(planned final shape; Stage 1 has one replica + Postgres)*
+## 3. Components *(nginx + second replica arrive with redemption; everything else below exists)*
 
 ```
             ┌──────────── docker compose ─────────────────────────────┐
@@ -72,15 +73,24 @@ For `spreadExact(total, weights)`: Σ parts = total exactly; parts ≥ 0; |part 
  harness/ (outside the app): data generator, golden carts, load script, invariant checker
 ```
 
-## 4. Data model *(planned)*
-- `rule_sets(version PK, rules JSONB, created_at, published_at)` — immutable once written.
-- `active_rule_set(id = 1 PK, version FK)` — single-row pointer; publish updates it.
-- `quotes(id PK, version, priced_at, customer_id, cart JSONB, customer_facts JSONB, result JSONB)` — result holds total, line allocations and trace.
-- `orders(id PK, quote_id, customer_id, status PENDING|CONFIRMED|ABANDONED, idempotency_key UNIQUE, …)`.
-- `offer_claims(customer_id, rule_id, status RESERVED|CONFIRMED|RELEASED, order_id, claimed_at, expires_at, PRIMARY KEY(customer_id, rule_id))` + append-only `offer_claim_log` for audit.
+## 4. Data model (`src/db/schema.ts`, migration `001_init`)
+- `rule_sets(version PK, rules JSONB, rule_count, note, created_at)`: immutable once written. Stores the **parsed** rules (defaults filled in), so changing a default in code can never change an old version.
+- `active_rule_set(id = 1 PK, version FK, published_at)`: single-row pointer; publish moves it.
+- `publish_log(seq, version, previous_version, published_at)`: audit chain of pointer moves.
+- `quotes(id uuid PK, version FK, priced_at, customer_id, cart JSONB, context JSONB, result JSONB, total, replica_id)`: inputs **and** output; `context` holds pricing time, branch and the customer facts used. Written once, never updated.
+- `orders(id PK, quote_id FK, customer_id, status PENDING|CONFIRMED|ABANDONED, idempotency_key UNIQUE, total, result, confirmed_at)`; partial index on confirmed orders per customer (visit count).
+- `offer_claims(customer_id, rule_id, status RESERVED|CONFIRMED|RELEASED, order_id, window_days, claimed_at, expires_at, PK(customer_id, rule_id))`. Read now for quotes; written by redemption *(planned)*.
+
+Migrations are TypeScript strings compiled into the app, applied at start-up under a Postgres advisory lock (several replicas starting together is safe; tested).
+
+### Publish and replay as built (`src/rulesets/`, `src/quotes/`)
+- **Publish** (`POST /rulesets`): validate → one transaction: advisory lock (serialises publishers so `max + 1` cannot collide), insert version, move pointer, log, `pg_notify`. Postgres sends NOTIFY only on COMMIT, so no replica hears of a version that is not durably live, and a failed publish changes nothing (tested).
+- **Replica** (`SnapshotStore`): one reference to an immutable compiled snapshot. On NOTIFY (dedicated LISTEN connection, auto-reconnect with backoff) or a 2 s poll, read the pointer; if it moved **forward**, compile fully, then swap the reference. Versions never move backwards, so a slow poll that read an old pointer cannot undo a newer swap; **rollback is therefore a new version** with old rules (`POST /rulesets/{v}/rollback`).
+- **Quote** (`POST /quotes`): take the snapshot reference once → read customer facts → pure engine → store inputs + result. A publish landing while the quote waits on the DB does not touch it (tested by interleaving).
+- **Replay** (`GET /quotes/{id}/replay`): load inputs, compile that version (LRU of 16 compiled versions; concurrent replays share one compile), run the engine, compare with the stored result as JSON values, report `match` and the differing paths.
 
 ## 5. Consistency model
-- **Rule sets:** strongly consistent in Postgres; replicas are eventually consistent within NOTIFY latency, backed by a periodic pointer poll. Guarantee: *every quote is internally consistent with exactly one version, and records it.* Two replicas may briefly price on adjacent versions — documented, not hidden.
+- **Rule sets:** strongly consistent in Postgres; replicas are eventually consistent within NOTIFY latency (measured: well under 1 s in tests), with the 2 s poll as the worst case if a NOTIFY is lost. Guarantee: *every quote is priced against exactly one version and records it.* The replica that publishes sees its own write immediately; another replica may price on the previous version for that short window. I chose this over a synchronous "all replicas acknowledged" publish because marketing publishes are rare and a few hundred ms of the old price is acceptable, while blocking quotes during a publish is not.
 - **Customer limits:** linearisable per `(customer, rule)` via the row lock taken by `INSERT … ON CONFLICT DO UPDATE … WHERE <claim is free>`; a claim is free if released, expired-reserved, or confirmed > 30 days ago.
 - **Quotes:** written once, never updated → replay is deterministic.
 
@@ -92,14 +102,23 @@ For `spreadExact(total, weights)`: Σ parts = total exactly; parts ≥ 0; |part 
 | Postgres down | `/health` → 503 so the LB stops routing; quotes needing customer facts fail fast with a clear error; redeem never confirms without a committed claim. |
 | Search blow-up on an adversarial cart | Deterministic node budget + per-rule combination cap; if hit, return best-so-far and set `trace.search.truncated` (harness asserts it never fires on the golden pack or load set). |
 | Duplicate redeem (client retry) | Idempotency key on redeem returns the original result. |
+| Two publishes at once | Advisory lock in the publish transaction: consecutive versions, pointer ends on the last (20 concurrent publishes tested). |
+| Slow poll returns an old pointer after a NOTIFY swap | Store only moves forward; the stale read is ignored (tested). |
+| Publish while a quote is in flight | Quote holds its snapshot reference; it finishes on the version it started with and records it (tested). |
+| Customer-facts read fails or times out | Quote returns 503 `customer_facts_unavailable`, never a price computed without the customer's limits. |
+| No version published yet | Quotes return 503 `no_published_rule_set`; `/health` shows `ruleSetVersion: null`. |
+| Two replicas start together | Migrations run under an advisory lock; one applies, the other finds nothing to do (tested). |
 
 ## 6a. How correctness is shown
 - **Golden pack (40 carts)** with hand-computed totals, every one also checked against an **exhaustive brute-force oracle** (`harness/brute-force.ts`) so a slip in hand math cannot bless a bug. 10 carts are traps where the **greedy baseline** (`harness/greedy.ts`, biggest deal first) is wrong — set packing, group locking, and spend thresholds lost to small item discounts.
 - **Random adversarial instances:** 400 per test run, B&B must equal brute force.
 - **Determinism:** each golden cart priced 1000× (traps) / 50× (others) → byte-identical JSON.
 - **Money invariants on every quote:** Σ line nets = total, Σ order shares = order discount, Σ applied savings = total discount.
+- **Versions against real Postgres** (`npm run test:db`): 200 quotes on 2 replicas while 5 versions are published; each quote's total equals exactly what its own version gives (no mixing) and all 200 replays match.
 
 ## 7. Deliberately left out / open
 - Multi-currency, taxes, branch-specific price lists (rules may filter by branch; prices come in the cart).
 - A rule-authoring UI — rules are JSON over the API.
-- **Open:** whether the per-quote customer-facts read is acceptable as "not blocking on the DB", or whether facts should be passed in by the caller / cached. Default plan: one indexed read with a short timeout, results stored on the quote.
+- **Decided:** the per-quote customer-facts read stays (one indexed round trip, 2 s timeout, only when the cart has a customer). Trusting facts sent by the caller would let a client claim "first visit" every time; caching them would make once-per-30-days wrong right after a redemption. Rule evaluation itself never touches the DB.
+- Quote retention/expiry: quotes are kept forever; a real system would archive them after the return window.
+- Draft/scheduled publishes ("go live at 09:00"): publish is immediate; rules can use `validFrom` instead.

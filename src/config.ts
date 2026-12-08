@@ -4,6 +4,8 @@ export interface Config {
   host: string;
   databaseUrl: string;
   replicaId: string;
+  /** Fallback poll of the active rule-set pointer (ms). NOTIFY is the fast path. */
+  rulesetPollMs: number;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -13,5 +15,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     databaseUrl: env.DATABASE_URL ?? "postgres://pricing:pricing@localhost:5432/pricing",
     // Shown in /health and response headers so harness runs can tell replicas apart.
     replicaId: env.REPLICA_ID ?? env.HOSTNAME ?? "local",
+    rulesetPollMs: Number(env.RULESET_POLL_MS ?? 2000),
   };
 }

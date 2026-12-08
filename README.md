@@ -12,7 +12,7 @@ Design: [docs/DESIGN.md](docs/DESIGN.md)
 | 2 | Rule model, money, exact-sum spread | ✅ |
 | 3 | Best-price branch-and-bound + trace | ✅ |
 | 4 | All rule types + 40-cart golden pack | ✅ |
-| 5 | Versioning, atomic publish, replay | ⏳ |
+| 5 | Versioning, atomic publish, replay | ✅ |
 | 6 | Redemption + once-per-30-days across 2 replicas | ⏳ |
 | 7 | Harness: load (p95) + invariant checker | ⏳ |
 | 8 | Rule simulation + failure hardening | ⏳ |
@@ -26,18 +26,26 @@ Prerequisites: Docker Desktop (Compose v2).
 docker compose up --build
 ```
 
-- App: http://localhost:8080 (`GET /health` → `{"status":"ok","db":"up"}`)
+- App: http://localhost:8080 (`GET /health` → `{"status":"ok","db":"up","ruleSetVersion":1}`)
+- The schema is created automatically on start-up. Nothing is priced until a rule set is published (quotes return 503 until then).
 - Postgres: `localhost:55432` (user/password/db: `pricing`) — exposed for the harness.
 
 Stop with `Ctrl+C`, or `docker compose down` (add `-v` to wipe the database).
 
-## API (so far)
+## API
 
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/health` | 200 if the replica can reach Postgres, else 503 |
 | POST | `/rulesets/validate` | Body: JSON array of rules. 200 `{valid:true}` or 422 with `path: message` errors |
 | POST | `/price` | Dry run: `{ rules, cart, context? }` → lowest total, per-line allocations, trace. Nothing stored. |
+| POST | `/rulesets` | Publish: rules array or `{ rules, note }` → 201 `{ version, publishedAt }`. Atomic; all replicas follow. |
+| GET | `/rulesets/active` | Live version in the DB and on this replica |
+| GET | `/rulesets/{version}` | The stored rules of any version |
+| POST | `/rulesets/{version}/rollback` | Re-publish an old version's rules as a new version |
+| POST | `/quotes` | `{ cart }` → priced on the live version, stored; returns `quoteId` + the same body as `/price` |
+| GET | `/quotes/{id}` | Stored quote: inputs (cart, context incl. customer facts) and result |
+| GET | `/quotes/{id}/replay` | Re-price from the stored inputs on the quote's version → `{ match, originalTotal, replayedTotal, differences, replayed }` |
 
 Example `/price` response (spec "greedy is wrong" cart):
 
@@ -57,6 +65,19 @@ Example `/price` response (spec "greedy is wrong" cart):
 ```
 
 Rejection reasons: `worse_total`, `exclusive_with` (+ `with`), `below_threshold`, `below_threshold_after_discounts`, `requirements_not_met`, `no_saving`, `outside_validity`, `branch_not_eligible`, `customer_required`, `not_nth_visit`, `already_redeemed_in_window`.
+
+### Publish, quote, replay
+
+```bash
+curl -X POST localhost:8080/rulesets -H "content-type: application/json" -d @rules.json
+# {"version":1,"publishedAt":"...","ruleCount":2}
+curl -X POST localhost:8080/quotes -H "content-type: application/json"   -d '{"cart":{"customerId":"c1","lines":[{"lineId":"1","sku":"shirt","category":"shirts","unitPrice":2000,"qty":2}]}}'
+# {"quoteId":"df99...","version":1,"total":2400,...}
+curl localhost:8080/quotes/<quoteId>/replay
+# {"version":1,"match":true,"originalTotal":2400,"replayedTotal":2400,"differences":[],...}
+```
+
+Publishing a new version afterwards does not change the replay of an old quote: it re-prices on the version and customer facts the quote recorded.
 
 ## Golden pack
 
@@ -91,7 +112,9 @@ Requires Node 22+.
 
 ```bash
 npm install
-npm test          # unit tests (no database needed)
+npm test          # unit + API tests (no database needed)
+docker compose up -d postgres
+npm run test:db   # integration tests on real Postgres (own database pricing_test)
 npm run build     # type-check + compile
 ```
 
@@ -106,7 +129,11 @@ docs/       design document
 
 ## Known limits
 
-_Filled in as stages land — see the design doc §7._
+- Replicas follow a publish within NOTIFY latency (sub-second); if a NOTIFY is lost, within the 2 s poll. During that window another replica can still quote the previous version (each quote records which).
+- Publishes take effect immediately; there are no scheduled publishes (use `validFrom` in rules).
+- Quotes are kept forever.
+
+More in the design doc §7.
 
 ## With another week
 

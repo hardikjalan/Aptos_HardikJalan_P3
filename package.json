@@ -10,6 +10,7 @@
     "start": "node dist/src/server.js",
     "dev": "tsx watch src/server.ts",
     "test": "vitest run",
+    "test:db": "vitest run -c vitest.db.config.ts",
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "golden": "tsx harness/golden/run.ts",
