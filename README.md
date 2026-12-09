@@ -7,7 +7,7 @@ A service that prices a restaurant cart against promotions published by marketin
 
 Rule sets are versioned, so any old quote can be re-priced later and give the same answer. A "once per 30 days" offer can be used only once, even when two branches try at the same second.
 
-**Design document (2 pages):** [docs/DESIGN.md](docs/DESIGN.md)
+**Design document:** [docs/DESIGN.md](docs/DESIGN.md)
 
 ---
 
@@ -59,17 +59,15 @@ Publishing new rules does not change this: the replay uses the version the quote
 
 ## 3. How it is tested
 
-| What is proven | How | Command | Result |
-|---|---|---|---|
-| Correct lowest price | 40 hand-checked carts; each expected total is also confirmed by trying every combination. 10 of them fool a greedy engine. | `npm run golden` | 40 of 40 correct |
-| Same answer every time | Each golden cart priced repeatedly (1,000 times for the tricky ones) must give identical output | `npm test` | passes |
-| Money adds up to the cent | Random tests of the discount split (1000 over 3 lines = 333 / 333 / 334); refund of the returned 334 line = 666 | `npm test` | passes |
-| Search is exact | Compared with an exhaustive solver on about 1,000 random carts per run | `npm test` | passes |
-| Offer used only once | 200 attempts at the same moment through both app copies | `npm run race` | 1 created, 199 refused |
-| Versions and replay | Rules published every 5 s during load, then every stored quote checked and 200 replayed | `npm run load -- --rps 60 --duration 30 --publish-every 5`, then `npm run invariants` | all checks hold |
-| Survives failures | Stops one app copy, kills the other and restarts Postgres while traffic flows | `npm run chaos` | no wrong prices, no lost or doubled orders |
+- **Correct lowest price:** 40 hand-checked carts, each also confirmed by trying every combination; 10 of them fool a greedy engine. Run `npm run golden`: 40 of 40 correct.
+- **Same answer every time:** the tricky carts are priced 1,000 times each and must give identical output (`npm test`).
+- **Money adds up to the cent:** random tests of the discount split, plus the assignment's example: 1000 over three lines is 333, 333, 334, and returning the 334 line refunds 666 (`npm test`).
+- **Search is exact:** compared with a try-everything solver on about 1,000 random carts per run (`npm test`).
+- **Offer used only once:** 200 attempts at the same moment through both app copies. Run `npm run race`: 1 created, 199 refused.
+- **Versions and replay:** rules re-published every 5 seconds under load, then every stored quote checked and 200 replayed. Run `npm run load -- --rps 60 --duration 30 --publish-every 5`, then `npm run invariants`: all checks hold.
+- **Survives failures:** one app copy stopped, the other killed and Postgres restarted while traffic flows. Run `npm run chaos`: no wrong prices, no lost or doubled orders.
 
-These need Node 22 and `npm install` first. `npm test` needs no database (143 tests). `npm run test:db` runs 21 more against real Postgres (`docker compose up -d postgres` first). `race`, `load`, `chaos` and `invariants` need the full stack running.
+Setup: Node 22, then `npm install`. `npm test` runs 143 tests with no database. `npm run test:db` runs 21 more on real Postgres (`docker compose up -d postgres` first). The race, load, chaos and invariants commands need the full stack running.
 
 Example output of `npm run race`:
 ```
@@ -82,7 +80,7 @@ Example output of `npm run race`:
 
 1. **Rules** are JSON. Types: item or category discount (percent or fixed), buy X get Y, bundle price, spend threshold. Any rule can add conditions: Nth visit this month, once per 30 days, valid dates, branches. Rules have priorities and exclusivity groups.
 2. **Publishing** saves a new numbered version in one transaction. Both app copies load it into memory within a second, so pricing never waits on the database for rules.
-3. **Pricing** finds every way each rule could apply, then searches for the cheapest valid combination. Each cart is first split into small independent parts, so the search stays exact and fast (95% of realistic carts in under 13 ms).
+3. **Pricing** finds every way each rule could apply, then searches for the cheapest valid combination. Each cart is first split into small independent parts, so the search stays exact and fast.
 4. **Quotes** store the cart, version, time and customer history used, so a replay is an exact re-run.
 5. **Orders** reserve once-per-30-days offers with a single database write that only one request can win. Abandoned reservations expire after 15 minutes.
 
@@ -90,33 +88,34 @@ Details and reasons: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## 5. API
 
-| Request | What it does |
-|---|---|
-| `POST /rulesets` | Publish a rule set (JSON list of rules). Becomes the live version on both app copies. |
-| `POST /rulesets/validate` | Check rules without publishing; lists every mistake. |
-| `POST /rulesets/simulate` | "What would recent carts have cost under this draft?" Nothing is saved. |
-| `GET /rulesets/active`, `GET /rulesets/{version}` | See the live version, or the rules of any version. |
-| `POST /rulesets/{version}/rollback` | Publish an old version's rules again, as a new version. |
-| `POST /price` | Price a cart against rules you send. Nothing is saved. |
-| `POST /quotes` | Price a cart on the live rules and save the quote. |
-| `GET /quotes/{id}/replay` | Re-price a saved quote on its own version and compare. |
-| `POST /orders` | Place an order from a quote (header `Idempotency-Key` required). Reserves limited offers. |
-| `POST /orders/{id}/confirm` and `/cancel` | Payment done (offer counted as used) / order abandoned (offer released). |
-| `POST /orders/{id}/refund-amount` | Refund for returned lines, e.g. `{"lineIds":["L3"]}`. Includes each line's share of order discounts. |
-| `GET /health` | Is this app copy up and connected to the database. |
+Rules:
+- `POST /rulesets` publishes a rule set; it becomes live on both app copies.
+- `POST /rulesets/validate` checks rules without publishing and lists every mistake.
+- `POST /rulesets/simulate` answers "what would recent carts have cost under this draft?" without saving anything.
+- `GET /rulesets/active` and `GET /rulesets/{version}` show the live version or any old one.
+- `POST /rulesets/{version}/rollback` publishes an old version's rules again, as a new version.
 
-Reasons a rule can be rejected in the trace: `worse_total`, `exclusive_with`, `below_threshold`, `below_threshold_after_discounts`, `requirements_not_met`, `no_saving`, `outside_validity`, `branch_not_eligible`, `customer_required`, `not_nth_visit`, `already_redeemed_in_window`.
+Pricing:
+- `POST /price` prices a cart against rules you send, without saving.
+- `POST /quotes` prices a cart on the live rules and saves the quote.
+- `GET /quotes/{id}/replay` re-prices a saved quote on its own version and compares.
 
-## 6. Speed (measured on a 4-core laptop running everything)
+Orders:
+- `POST /orders` places an order from a quote (needs an `Idempotency-Key` header) and reserves limited offers.
+- `POST /orders/{id}/confirm` marks it paid; `POST /orders/{id}/cancel` abandons it and releases offers.
+- `POST /orders/{id}/refund-amount` with `{"lineIds":["L3"]}` gives the refund for returned lines, including their share of order discounts.
 
-| Test | Result |
-|---|---|
-| Engine alone: 500 rules, 30-item carts | half under 5 ms, 95% under 13 ms |
-| Through the API, 60 requests per second | 95% under 37 ms, no errors |
-| Through the API, 150 requests per second | no errors, but slow (95% under 633 ms) |
-| Through the API, 200 requests per second | the laptop is overloaded: **target not met here** |
+`GET /health` shows whether an app copy is up and connected to the database.
 
-More numbers and the tools that produced them: [harness/README.md](harness/README.md).
+## 6. Speed
+
+Measured on a 4-core laptop that also runs Docker, Postgres and the load tester:
+- **Engine alone** (500 rules, 30-item carts): half of carts under 5 ms, 95% under 13 ms.
+- **Through the API at 60 requests per second:** 95% under 37 ms, no errors.
+- **At 150 per second:** no errors, but slow (95% under 633 ms).
+- **At 200 per second:** the laptop is overloaded, so the target is **not met here**.
+
+More detail on the test tools: [harness/README.md](harness/README.md).
 
 ## 7. Project layout
 
