@@ -55,6 +55,7 @@ Stop with `Ctrl+C`, or `docker compose down` (add `-v` to wipe the database).
 | POST | `/orders` | Redeem: `{ quoteId }` + header `Idempotency-Key` → 201 PENDING order with reserved offers; 409 `offer_already_claimed` + `repriced` quote if another order got the offer first |
 | GET | `/orders/{id}` | Order status |
 | POST | `/orders/{id}/confirm` | Payment done → CONFIRMED; the 30-day window starts. 409 `reservation_lost` if the reservation lapsed and was taken |
+| POST | `/orders/{id}/refund-amount` | Partial return: `{ lineIds }` → refund for those lines of a CONFIRMED order = what was paid for them, including each line's exact share of order discounts (spec: 1000 over three lines → returning the 334 line refunds 666). Read-only; 409 if not confirmed, 422 unknown line |
 | POST | `/orders/{id}/cancel` | Abandon → offers released immediately (otherwise they free themselves after 15 min) |
 | POST | `/rulesets/simulate` | Draft rules re-priced on recent real carts: `{ rules, sample?, baseline? }` → money change, carts cheaper/dearer, per-rule effect, unused rules, engine time, warnings. Nothing stored. |
 | GET | `/quotes/{id}/replay` | Re-price from the stored inputs on the quote's version → `{ match, originalTotal, replayedTotal, differences, replayed }` |
