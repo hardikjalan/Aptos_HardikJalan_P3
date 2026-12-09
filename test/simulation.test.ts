@@ -52,7 +52,10 @@ describe("POST /rulesets/simulate", () => {
     ]);
     expect(r.biggestChanges).toHaveLength(2);
     expect(r.biggestChanges[0]).toMatchObject({ before: 3600, after: 2400, delta: -1200 });
-    expect(r.warnings).toContain("the draft changes the discount given away by 300% on these carts");
+    expect(r.warnings).toContain("the draft gives away 300% more discount on these carts");
+    expect(r.summary).toBe(
+      "3 past carts re-priced under the draft: 2 cheaper, 0 dearer, 1 unchanged. Discount given away goes from 8.00 to 32.00 (+300%). Amounts in the report are in minor units (cents).",
+    );
 
     // A simulation is read-only: no new quotes, no new version.
     expect(quoteRepo.rows.size).toBe(stored);
@@ -65,7 +68,7 @@ describe("POST /rulesets/simulate", () => {
     const typo = { ...SHIRT40, id: "SHRT40", target: { categories: ["shrits"] } };
     const r = (await app.inject({ method: "POST", url: "/rulesets/simulate", payload: { rules: [SHIRT10, typo] } })).json();
     expect(r.unusedDraftRules).toEqual(["SHRT40"]);
-    expect(r.warnings).toContain("1 draft rule(s) would not apply to any sampled cart");
+    expect(r.warnings).toContainEqual(expect.stringMatching(/^rule SHRT40 would not apply to any of the \d+ sampled carts \(check its SKUs/));
     expect(r.money.deltaDiscount).toBe(0);
   });
 

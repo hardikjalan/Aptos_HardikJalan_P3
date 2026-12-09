@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
 import type { Cart } from "../domain/cart.js";
+import { netPaid, refundForReturnedLines } from "../domain/refund.js";
 import type { PriceResult } from "../engine/price.js";
 import type { QuoteResponse, QuoteService } from "../quotes/service.js";
 import type { SnapshotStore } from "../rulesets/snapshot-store.js";
@@ -147,6 +148,41 @@ export class OrderService {
     const r = await this.deps.pool.query("SELECT result, status FROM orders WHERE id = $1", [orderId]);
     const row = r.rows[0] as { result: OrderBody; status: OrderStatus } | undefined;
     return row ? { ...row.result, status: row.status } : null;
+  }
+
+  /**
+   * How much to refund if the customer returns these lines of a confirmed order: what was
+   * actually paid for them, i.e. the line price minus its unit discounts and minus its exact
+   * share of any order-level discount, as stored on the quote. Read-only: it computes the
+   * amount, it does not record a return (that belongs to a returns system).
+   */
+  async refundAmount(orderId: string, lineIds: readonly string[]): Promise<Outcome> {
+    if (!isUuid(orderId)) return { status: 404, body: { error: "not_found" } };
+    const r = await this.deps.pool.query(
+      "SELECT o.status, q.result FROM orders o JOIN quotes q ON q.id = o.quote_id WHERE o.id = $1",
+      [orderId],
+    );
+    const row = r.rows[0] as { status: OrderStatus; result: PriceResult } | undefined;
+    if (!row) return { status: 404, body: { error: "not_found" } };
+    if (row.status !== "CONFIRMED") return { status: 409, body: { error: "order_not_confirmed", status: row.status } };
+    const lines = row.result.lines;
+    const unknown = lineIds.filter((id) => !lines.some((l) => l.lineId === id));
+    if (unknown.length) return { status: 422, body: { error: "unknown_line", lineIds: unknown } };
+    const returned = lines.filter((l) => lineIds.includes(l.lineId));
+    return {
+      status: 200,
+      body: {
+        orderId,
+        refund: refundForReturnedLines(lines, lineIds),
+        lines: returned.map((l) => ({
+          lineId: l.lineId,
+          gross: l.gross,
+          unitDiscount: l.unitDiscount,
+          orderDiscountShare: l.orderDiscountShare,
+          paid: netPaid(l),
+        })),
+      },
+    };
   }
 
   /** Payment succeeded. Turns RESERVED claims into CONFIRMED ones; the 30-day window starts now. */

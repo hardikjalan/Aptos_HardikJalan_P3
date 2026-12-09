@@ -34,4 +34,5 @@ times.sort((a, b) => a - b);
 const pct = (p: number) => times[Math.min(times.length - 1, Math.floor((p / 100) * times.length))]!.toFixed(2);
 console.log(`carts=${N} rules=500 lines=30 profile=${profile}`);
 console.log(`p50=${pct(50)}ms p95=${pct(95)}ms p99=${pct(99)}ms max=${times.at(-1)!.toFixed(2)}ms truncated=${truncatedCount}`);
-console.log("worst:", worst);
+console.log(`(engine time per cart, no HTTP or database; "truncated" = carts where the search hit its step budget and returned the best price found)`);
+console.log(`slowest cart: ${worst.ms.toFixed(1)} ms, ${worst.nodes} search steps, ${worst.candidates} candidate deal applications${worst.truncated ? ", truncated" : ""}`);

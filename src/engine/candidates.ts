@@ -105,7 +105,10 @@ const keyOf = (picked: number[]) => [...picked].sort((a, b) => a - b).join(",");
  * Multi-unit rules (bundle, buy-x-get-y) can have many combinations; enumeration stops
  * at `limit` and reports `truncated` so the trace can say so (deterministic either way).
  */
-export function generateCandidates(rule: CompiledRule, classes: readonly UnitClass[], limit = 2000): GenerateResult {
+/** Most ways one multi-unit rule may be applied to one cart before enumeration stops (bounds the search). */
+export const MAX_COMBOS_PER_RULE = 2000;
+
+export function generateCandidates(rule: CompiledRule, classes: readonly UnitClass[], limit = MAX_COMBOS_PER_RULE): GenerateResult {
   const def = rule.def;
   const avail = classes.map((c) => c.units.length);
   const eligible = (m: Matcher) => classes.filter((c) => m(c)).map((c) => c.idx);

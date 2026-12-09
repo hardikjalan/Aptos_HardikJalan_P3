@@ -25,7 +25,6 @@ export const CartSchema = z
     });
   });
 
-export type CartLine = z.infer<typeof CartLineSchema>;
 export type Cart = z.infer<typeof CartSchema>;
 
 /**

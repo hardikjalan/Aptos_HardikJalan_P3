@@ -12,11 +12,14 @@
  * 2. Versions: result.version = trace.version = the quote's recorded version (no quote mixes
  *    versions), and the version was published before the quote was priced. Also reports how
  *    long after a newer publish a replica still quoted the old version (replica lag).
- * 3. Replay: N random quotes re-priced through GET /quotes/{id}/replay must all match.
- *    Replay runs TODAY's engine. Quotes priced by an earlier engine release can legitimately
- *    differ (a truncated search, a different tie-break); quotes do not record the engine
- *    version yet. --since <time the current build started> limits the invariant to quotes
- *    priced by the current engine and reports older mismatches separately, as information.
+ * 3. Replay: N random quotes re-priced through GET /quotes/{id}/replay.
+ *    - The replayed TOTAL must equal the original total, always (FAIL otherwise).
+ *    - The full answer (line split, trace) must be identical too. Replay runs TODAY's engine
+ *      and quotes do not record the engine version yet, so a quote priced by an earlier
+ *      engine release can legitimately split a tie differently with the same total. Such
+ *      quotes are reported as a WARN, not a failure.
+ *    - --since <time the current build started>: quotes priced after it must be identical in
+ *      every detail (FAIL otherwise); older quotes are reported separately, for information.
  * 4. Once per N days: no customer has two CONFIRMED orders using the same limited rule within
  *    its window, and every confirmed claim belongs to a confirmed order.
  * 5. Orders: an order's total equals its quote's total.
@@ -90,8 +93,10 @@ report("each quote priced on exactly one, already published version", quotes.len
 console.log(`          replica lag: a superseded version was still quoted at most ${Math.max(0, maxLagMs)} ms after the newer publish`);
 
 // ---- 3: replay ---------------------------------------------------------------------------
+interface ReplayOutcome { id: string; status: number; totalSame: boolean; identical: boolean; differences: string[]; error?: string }
+
 async function replayAll(ids: string[]) {
-  const bad: string[] = [];
+  const out: ReplayOutcome[] = [];
   const replicas: Record<string, number> = {};
   for (let i = 0; i < ids.length; i += 20) {
     await Promise.all(
@@ -100,16 +105,41 @@ async function replayAll(ids: string[]) {
           const res = await fetch(`${BASE}/quotes/${id}/replay`);
           const rep = res.headers.get("x-replica-id") ?? "?";
           replicas[rep] = (replicas[rep] ?? 0) + 1;
-          const body = (await res.json()) as { match?: boolean; differences?: string[] };
-          if (res.status !== 200 || !body.match) bad.push(`${id}: status ${res.status}, differences ${JSON.stringify(body.differences?.slice(0, 4))}`);
+          const body = (await res.json()) as { match?: boolean; originalTotal?: number; replayedTotal?: number; differences?: string[] };
+          const ok = res.status === 200;
+          out.push({
+            id,
+            status: res.status,
+            totalSame: ok && body.originalTotal === body.replayedTotal,
+            identical: ok && body.match === true,
+            differences: body.differences ?? [],
+          });
         } catch (err) {
-          bad.push(`${id}: ${(err as Error).message}`);
+          out.push({ id, status: 0, totalSame: false, identical: false, differences: [], error: (err as Error).message });
         }
       }),
     );
   }
-  return { bad, replicas };
+  return { out, replicas };
 }
+
+/** "$.lines[16].orderDiscountShare" → "line 17 discount split"; keeps the message readable. */
+function describe(differences: string[]): string {
+  const parts = new Set<string>();
+  for (const d of differences) {
+    const line = /^\$\.lines\[(\d+)\]/.exec(d);
+    if (line) parts.add(`line ${Number(line[1]) + 1} discount split`);
+    else if (d.startsWith("$.trace.search")) parts.add("search step count");
+    else if (d.startsWith("$.trace")) parts.add("which rules the trace lists");
+    else parts.add(d.replace(/^\$\./, ""));
+  }
+  const list = [...parts];
+  return list.slice(0, 4).join(", ") + (list.length > 4 ? `, +${list.length - 4} more` : "");
+}
+
+const totalProblem = (o: ReplayOutcome) =>
+  o.error ? `quote ${o.id}: replay failed (${o.error})` : o.status !== 200 ? `quote ${o.id}: replay answered HTTP ${o.status}` : `quote ${o.id}: replayed total differs from the original`;
+
 const current = (
   await pool.query<{ id: string }>(
     "SELECT id FROM quotes WHERE $2 = '' OR priced_at >= $2::timestamptz ORDER BY md5(id::text) LIMIT $1",
@@ -117,17 +147,39 @@ const current = (
   )
 ).rows.map((r) => r.id);
 const cur = await replayAll(current);
+const scope = SINCE ? ` (quotes priced since ${SINCE})` : "";
 report(
-  `replay matches the original${SINCE ? ` (quotes since ${SINCE})` : ""} (served by ${JSON.stringify(cur.replicas)})`,
+  `replayed quotes give the same total as when they were priced${scope}; served by ${JSON.stringify(cur.replicas)}`,
   current.length,
-  cur.bad,
+  cur.out.filter((o) => !o.totalSame).map(totalProblem),
 );
+const detail = cur.out.filter((o) => o.totalSame && !o.identical);
+if (SINCE) {
+  report(
+    `replayed quotes are identical in every detail (lines and trace)${scope}`,
+    current.length,
+    detail.map((o) => `quote ${o.id}: same total, but differs in ${describe(o.differences)}`),
+  );
+} else if (detail.length === 0) {
+  console.log(`  ok    replayed quotes are identical in every detail (lines and trace): ${current.length} checked`);
+} else {
+  console.log(
+    `  WARN  ${current.length - detail.length} of ${current.length} replayed quotes are identical in every detail; ${detail.length} have the same total but split it differently.`,
+  );
+  console.log(`          Most likely priced by an earlier engine release (quotes do not record the engine version yet; see README Known limits).`);
+  console.log(`          To check only quotes priced by the running engine strictly: npm run invariants -- --since <time it was deployed>`);
+  for (const o of detail.slice(0, 3)) console.log(`          e.g. quote ${o.id}: differs in ${describe(o.differences)}`);
+}
 if (SINCE) {
   const older = (
     await pool.query<{ id: string }>("SELECT id FROM quotes WHERE priced_at < $2::timestamptz ORDER BY md5(id::text) LIMIT $1", [REPLAYS, SINCE])
   ).rows.map((r) => r.id);
   const old = await replayAll(older);
-  console.log(`  info  replay of ${older.length} quotes priced by an earlier engine release: ${older.length - old.bad.length} identical, ${old.bad.length} differ (expected after an engine change)`);
+  const same = old.out.filter((o) => o.identical).length;
+  const sameTotal = old.out.filter((o) => o.totalSame).length;
+  console.log(
+    `  info  ${older.length} quotes priced before ${SINCE} (possibly by an earlier engine): ${sameTotal} give the same total, ${same} are identical in every detail`,
+  );
 }
 
 // ---- 4: once per N days ------------------------------------------------------------------

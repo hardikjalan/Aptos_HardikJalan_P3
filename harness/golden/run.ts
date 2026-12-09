@@ -82,8 +82,10 @@ async function main() {
     rows.push(checkCase(c, q));
   }
   const pad = (s: string | number, n: number) => String(s).padEnd(n);
-  console.log(`Golden pack — ${url ? `via ${url}` : "in-process engine"}\n`);
-  console.log(`${pad("id", 5)}${pad("expected", 10)}${pad("engine", 9)}${pad("greedy", 9)}${pad("", 4)}title`);
+  console.log(`Golden pack: 40 carts with hand-checked totals, ${url ? `priced via ${url}` : "priced by the engine in-process"}`);
+  console.log(`Amounts are in minor units (cents). "greedy" = a naive engine that always takes the biggest deal first;`);
+  console.log(`✗ marks carts where greedy gets the price wrong. "ok" = the engine's total equals the expected total.\n`);
+  console.log(`${pad("id", 5)}${pad("expected", 10)}${pad("engine", 9)}${pad("greedy", 9)}${pad("", 5)}what the cart tests`);
   for (const r of rows) {
     const mark = r.problems.length ? "FAIL" : "ok";
     const g = r.greedyWrong ? `${r.greedy}✗` : String(r.greedy);
@@ -92,7 +94,7 @@ async function main() {
   }
   const failed = rows.filter((r) => r.problems.length);
   const greedyWrong = rows.filter((r) => r.greedyWrong).length;
-  console.log(`\n${rows.length - failed.length}/${rows.length} carts correct · greedy baseline wrong on ${greedyWrong} carts (✗)`);
+  console.log(`\n${rows.length - failed.length} of ${rows.length} carts priced correctly by the engine · greedy would get ${greedyWrong} of them wrong (✗)`);
   process.exit(failed.length ? 1 : 0);
 }
 

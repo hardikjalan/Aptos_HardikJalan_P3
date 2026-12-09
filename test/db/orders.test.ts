@@ -219,6 +219,30 @@ describe("abandoned orders free the offer", () => {
   });
 });
 
+describe("partial return", () => {
+  it("refunds what the returned line actually paid, including its share of the order discount", async () => {
+    // Three 1000 lines, WELCOME 500 off the order → spread 166 / 167 / 167 (largest remainder, ties to the last lines).
+    const three = {
+      customerId: "c9",
+      lines: ["a", "b", "c"].map((id) => ({ lineId: id, sku: `sock-${id}`, category: "socks", unitPrice: 1000, qty: 1 })),
+    };
+    const q = await r1.quotes.create(three);
+    expect(q.total).toBe(2500);
+    expect(q.lines.map((l) => l.orderDiscountShare)).toEqual([166, 167, 167]);
+    const order = (await r1.orders.redeem(q.quoteId, key("ret"))).body as OrderBody;
+
+    // Not paid yet → nothing to refund.
+    expect((await r1.orders.refundAmount(order.orderId, ["c"])).status).toBe(409);
+    await r1.orders.confirm(order.orderId);
+
+    expect(await r2.orders.refundAmount(order.orderId, ["c"])).toMatchObject({ status: 200, body: { refund: 833 } });
+    // Returning everything refunds exactly what was paid: no cent lost or invented.
+    expect((await r2.orders.refundAmount(order.orderId, ["a", "b", "c"])).body).toMatchObject({ refund: 2500 });
+    expect((await r2.orders.refundAmount(order.orderId, ["zzz"])).status).toBe(422);
+    expect((await r2.orders.refundAmount("00000000-0000-0000-0000-000000000000", ["a"])).status).toBe(404);
+  });
+});
+
 describe("refusals", () => {
   it("expired quote → 410; unknown quote → 404", async () => {
     const q = await r1.quotes.create(cart("c8"));

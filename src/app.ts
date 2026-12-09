@@ -34,6 +34,7 @@ export interface AppDeps {
 const PublishSchema = z.strictObject({ rules: z.unknown(), note: z.string().max(500).optional() });
 const QuoteRequestSchema = z.strictObject({ cart: CartSchema });
 const RedeemSchema = z.strictObject({ quoteId: z.uuid() });
+const RefundSchema = z.strictObject({ lineIds: z.array(z.string().min(1)).min(1).max(100) });
 const IdempotencyKey = z.string().min(8).max(200);
 const VersionParam = z.coerce.number().int().positive();
 
@@ -64,9 +65,11 @@ const DryRunSchema = z.strictObject({
   context: PricingContextSchema.partial({ pricedAt: true }).optional(),
 });
 
+/** 1 MB: a 500-rule set is ~150 KB and a 100-line cart ~15 KB; anything bigger is a mistake or abuse. */
+const MAX_BODY_BYTES = 1024 * 1024;
+
 export function buildApp(deps: AppDeps): FastifyInstance {
-  // 1 MB: a 500-rule set is ~150 KB and a 100-line cart ~15 KB; anything bigger is a mistake or abuse.
-  const app = Fastify({ logger: process.env.NODE_ENV !== "test", bodyLimit: 1_048_576 });
+  const app = Fastify({ logger: process.env.NODE_ENV !== "test", bodyLimit: MAX_BODY_BYTES });
   const now = deps.now ?? (() => new Date());
 
   // One place that turns failures into answers a client can act on, without leaking internals.
@@ -292,6 +295,18 @@ function registerOrderRoutes(app: FastifyInstance, orders: OrderService): void {
 
   app.post<{ Params: { id: string } }>("/orders/:id/confirm", async (req, reply) => {
     const out = await orders.confirm(req.params.id);
+    reply.code(out.status);
+    return out.body;
+  });
+
+  // Partial return: what to refund for these lines (read-only; see OrderService.refundAmount).
+  app.post<{ Params: { id: string } }>("/orders/:id/refund-amount", async (req, reply) => {
+    const body = RefundSchema.safeParse(req.body);
+    if (!body.success) {
+      reply.code(422);
+      return { errors: formatIssues(body.error.issues) };
+    }
+    const out = await orders.refundAmount(req.params.id, body.data.lineIds);
     reply.code(out.status);
     return out.body;
   });

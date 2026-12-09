@@ -18,6 +18,8 @@ interface RuleUse {
 }
 
 export interface SimulationReport {
+  /** One plain sentence for a person: what the draft would have done to these carts. */
+  summary: string;
   sample: { quotes: number; versions: Record<string, number> };
   baseline: { kind: "active" | "recorded"; version: number | null };
   money: {
@@ -130,6 +132,7 @@ export async function simulate(samples: readonly SimulationSample[], o: Simulate
   const deltaDiscount = draftDiscount - baselineDiscount;
 
   const report: SimulationReport = {
+    summary: "",
     sample: { quotes: samples.length, versions },
     baseline: { kind: o.baseline.kind, version: o.baseline.kind === "active" ? o.baseline.version : null },
     money: {
@@ -154,6 +157,16 @@ export async function simulate(samples: readonly SimulationSample[], o: Simulate
     warnings: [],
   };
 
+  const money = (minor: number) => (minor / 100).toFixed(2);
+  const m = report.money;
+  report.summary =
+    samples.length === 0
+      ? "No stored quotes to compare against yet; price some carts first."
+      : `${samples.length} past carts re-priced under the draft: ${report.carts.cheaper} cheaper, ${report.carts.dearer} dearer, ${report.carts.unchanged} unchanged. ` +
+        `Discount given away goes from ${money(m.baselineDiscount)} to ${money(m.draftDiscount)}` +
+        (m.deltaPct === null ? "." : ` (${m.deltaPct >= 0 ? "+" : ""}${m.deltaPct}%).`) +
+        ` Amounts in the report are in minor units (cents).`;
+
   const w = report.warnings;
   if (samples.length === 0) w.push("no stored quotes to simulate against; nothing was compared");
   if (truncated > 0)
@@ -161,7 +174,8 @@ export async function simulate(samples: readonly SimulationSample[], o: Simulate
   if (report.performance.engineMs.p95 > o.engineBudgetMs)
     w.push(`draft engine p95 ${report.performance.engineMs.p95} ms is over the ${o.engineBudgetMs} ms budget (many overlapping rules in few exclusivity groups is the usual cause)`);
   if (report.money.deltaPct !== null && Math.abs(report.money.deltaPct) >= 20)
-    w.push(`the draft changes the discount given away by ${report.money.deltaPct}% on these carts`);
-  if (unusedDraftRules.length > 0) w.push(`${unusedDraftRules.length} draft rule(s) would not apply to any sampled cart`);
+    w.push(`the draft gives away ${Math.abs(report.money.deltaPct)}% ${report.money.deltaPct > 0 ? "more" : "less"} discount on these carts`);
+  for (const id of unusedDraftRules)
+    w.push(`rule ${id} would not apply to any of the ${samples.length} sampled carts (check its SKUs, categories, dates or branches)`);
   return report;
 }

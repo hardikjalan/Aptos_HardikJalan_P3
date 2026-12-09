@@ -248,8 +248,12 @@ export function makeOrderSaver(orderRules: readonly CompiledRule[]) {
   };
 }
 
-/** Nodes for the seed phase of search(); counted inside the overall node budget. */
-export const SEED_BUDGET = 200;
+/**
+ * Nodes for the seed pass (see searchCore): a short first search that keeps exclusivity groups
+ * free for order-level rules, to find a strong starting price early. Small next to the 50,000
+ * budget; large enough to reach a first complete solution on 30-line carts.
+ */
+const SEED_BUDGET = 1000;
 
 /**
  * Optional help for searchCore from the component split (see search()):
@@ -512,7 +516,7 @@ function searchCore(input: SearchInput, hints?: CoreHints): CoreResult {
 
   if (orderGroups.size > 0 && m + stackables.length > 0) {
     seeding = true;
-    budget = Math.min(nodeBudget, 1000);
+    budget = Math.min(nodeBudget, SEED_BUDGET);
     dfsUnits(0, 0, 0);
     seeding = false;
     truncated = false;
@@ -610,7 +614,11 @@ interface CompSolution {
   truncated: boolean;
 }
 
-/** Nodes a component gets to finish as one search before we branch on a group's owner. */
+/**
+ * Nodes a component gets to finish as one search before we branch on a group's owner.
+ * Measured: components that finish at all on realistic data do so in a few hundred nodes;
+ * the ones that need branching run into the hundreds of thousands, so 2,000 separates them cheaply.
+ */
 const WHOLE_COMPONENT_TRY = 2000;
 
 /**

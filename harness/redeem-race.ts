@@ -62,13 +62,15 @@ const ms = Math.round(performance.now() - t0);
 
 const won = results.filter((r) => r.status === 201);
 const lost = results.filter((r) => r.status === 409 && r.body.error === "offer_already_claimed");
-console.log(`        ${N} redemptions in ${ms} ms; statuses ${JSON.stringify(count(results.map((r) => String(r.status))))}`);
-console.log(`        served by: ${JSON.stringify(count(results.map((r) => r.replica)))}`);
+const st = count(results.map((r) => String(r.status)));
+const other = N - (st["201"] ?? 0) - (st["409"] ?? 0);
+console.log(`        ${N} simultaneous redemptions in ${ms} ms: ${st["201"] ?? 0} created, ${st["409"] ?? 0} refused (offer already used)${other ? `, ${other} other ${JSON.stringify(st)}` : ""}`);
+console.log(`        handled by replicas: ${JSON.stringify(count(results.map((r) => r.replica)))}`);
 check(won.length === 1, `exactly 1 redemption succeeded (got ${won.length})`);
 check(lost.length === N - 1, `${N - 1} refused with offer_already_claimed (got ${lost.length})`);
 check(
   lost.every((l) => l.body.repriced?.total === WITHOUT_OFFER && l.body.repriced.trace.rejected.some((x: any) => x.rule === "WELCOME" && x.reason === "already_redeemed_in_window")),
-  `every loser re-priced at ${WITHOUT_OFFER} with WELCOME → already_redeemed_in_window in the trace`,
+  `all ${N - 1} refused orders were re-quoted at ${WITHOUT_OFFER} without the WELCOME offer, and their trace says why (already_redeemed_in_window)`,
 );
 
 if (won[0]) {
@@ -81,7 +83,7 @@ if (DB !== "none") {
   const claims = await pool.query("SELECT order_id, status FROM offer_claims WHERE customer_id = $1", [customer]);
   const orders = await pool.query("SELECT count(*)::int AS n FROM orders WHERE customer_id = $1", [customer]);
   await pool.end();
-  check(claims.rowCount === 1 && claims.rows[0].status === "CONFIRMED" && claims.rows[0].order_id === won[0]?.body.orderId, "Postgres: one CONFIRMED claim, owned by the winner");
+  check(claims.rowCount === 1 && claims.rows[0].status === "CONFIRMED" && claims.rows[0].order_id === won[0]?.body.orderId, "database: the offer is recorded as used once, by the winning order");
   check(orders.rows[0].n === 1, `Postgres: one order for the customer (got ${orders.rows[0].n})`);
 }
 
