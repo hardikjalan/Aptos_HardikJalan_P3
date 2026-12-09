@@ -21,13 +21,15 @@ docker compose up --build
 
 This starts Postgres, **two copies of the app** (to prove things stay correct across servers) and nginx in front of them, sharing requests between the two.
 
-- Open http://localhost:8080/health. It should show `"status":"ok"`. For the first few seconds nginx may answer 502 while the apps start.
+- Open http://localhost:8080/health in a browser. It should show `"status":"ok"`. For the first few seconds nginx may answer 502 while the apps start.
 - Nothing can be priced until a rule set is published (step 2).
 - Stop with `Ctrl+C`. `docker compose down -v` also deletes the database.
 
 ## 2. Try it in 2 minutes
 
 Run these from the project folder. They use the example from the assignment: 2 shirts at 20.00 and a cap at 10.00, with rule **X** "buy 2 shirts, get a cap free" and rule **Y** "40% off shirts" ([examples/rules.json](examples/rules.json), [examples/cart.json](examples/cart.json)). All amounts are in cents.
+
+The commands below are for macOS, Linux or Git Bash. **On Windows PowerShell**, use the block at the end of this section instead (in PowerShell, plain `curl` means something else).
 
 **Publish the rules:**
 ```bash
@@ -56,6 +58,17 @@ curl localhost:8080/quotes/<quoteId>/replay
 {"version":1,"match":true,"originalTotal":3400,"replayedTotal":3400,"differences":[]}
 ```
 Publishing new rules does not change this: the replay uses the version the quote recorded.
+
+**The same three steps in Windows PowerShell** (paste all lines at once):
+```powershell
+Invoke-RestMethod http://localhost:8080/rulesets -Method Post -ContentType application/json -InFile examples/rules.json
+$q = Invoke-RestMethod http://localhost:8080/quotes -Method Post -ContentType application/json -InFile examples/cart.json
+"total: $($q.total)"; $q.trace | ConvertTo-Json -Depth 5
+Invoke-RestMethod "http://localhost:8080/quotes/$($q.quoteId)/replay" | Select-Object version, match, originalTotal, replayedTotal
+```
+This prints `total: 3400`, the trace (rule Y applied, rule X rejected as `worse_total`) and `match: True`.
+
+The `npm run ...` commands in the next section work the same in every terminal.
 
 ## 3. How it is tested
 
