@@ -2,7 +2,7 @@
 
 Prices a cart against marketing-published promotion rules and returns the **lowest valid total**, an **explanation trace**, and **exact line-level discount allocations**. Rule sets are versioned so any past quote can be replayed.
 
-Design: [docs/DESIGN.md](docs/DESIGN.md)
+Design (2 pages): [docs/DESIGN.md](docs/DESIGN.md) · full reasoning, measurements and failure table: [docs/DESIGN-DETAILS.md](docs/DESIGN-DETAILS.md)
 
 ## Status
 
@@ -17,7 +17,7 @@ Design: [docs/DESIGN.md](docs/DESIGN.md)
 | 7 | Harness: load (p95) + invariant checker | ✅ (200 rps target not met on this laptop, see Performance) |
 | 8 | Rule simulation + failure hardening | ✅ (and it exposed an engine weakness) |
 | 9 | Engine fix: split carts into independent components | ✅ (realistic carts proven optimal; 60 rps p95 37 ms) |
-| 10 | Final docs + packaging | ⏳ |
+| 10 | Final docs + packaging | ✅ |
 
 ## Run it
 
@@ -221,8 +221,16 @@ docs/       design document
 - Nth-visit rules are checked at quote time; two orders by one customer confirmed at the same instant could both count as visit N (once-per-30-days does not have this gap).
 - A replica that dies after committing an order but before replying leaves the client with a 502; the client must retry with the same `Idempotency-Key` to get its order.
 
-More in the design doc §7.
+More in [docs/DESIGN-DETAILS.md](docs/DESIGN-DETAILS.md) §7.
 
 ## With another week
 
-_Filled in at the end._
+In order of value:
+
+1. **Record the engine version on every quote** and keep the previous engine runnable for replay. Today replay is exact for quotes from the current engine only; after my stage-9 engine change, old quotes kept their totals but some split ties differently. A version column plus a small engine registry closes this.
+2. **Packing-aware bound inside a component** (an LP relaxation of the set-packing problem, solved incrementally). This is what tangled rule sets need; realistic carts are already proven optimal, so it matters only for rule sets where every rule touches every cart.
+3. **Reach 200 rps.** Measure on a machine with dedicated cores, then scale `ENGINE_WORKERS` and replicas; cache customer facts per request burst only if the DB read becomes the bottleneck (it is 2 ms p95 today). Move rule simulation into the worker pool too, so a large simulation never shares the HTTP thread.
+4. **Nth-visit as a claim**, keyed (customer, rule, month), with the same conditional upsert as once-per-30-days, so two simultaneous confirms cannot both be "visit 3".
+5. **Scheduled publishes and an approval step** (draft → simulated → approved → live at a time), building on the simulation report.
+6. **Quote retention**: archive quotes after the return window; keep orders and claims.
+7. Contract tests for the HTTP API and an OpenAPI document generated from the zod schemas.
