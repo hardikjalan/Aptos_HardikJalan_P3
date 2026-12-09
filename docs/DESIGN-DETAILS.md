@@ -1,6 +1,6 @@
 # P3 — Design details (long version)
 
-> The two-page design is [DESIGN.md](DESIGN.md). This file keeps the full reasoning, measurements and failure table it summarises; it grew stage by stage, so it also records what was tried and reverted.
+> **Optional reading.** The design document is [DESIGN.md](DESIGN.md). This is my build log behind it: full reasoning, every measurement, and what was tried and reverted. It was written as the project grew, so it refers to build stages (stage 1 = first skeleton … stage 9 = the cart-splitting fix).
 
 ## 1. The hard core (named up front)
 
