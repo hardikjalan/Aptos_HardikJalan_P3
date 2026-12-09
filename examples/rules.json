@@ -1,0 +1,14 @@
+[
+  {
+    "id": "X",
+    "type": "buy_x_get_y",
+    "buy": { "target": { "categories": ["shirts"] }, "qty": 2 },
+    "get": { "target": { "skus": ["cap"] }, "qty": 1 }
+  },
+  {
+    "id": "Y",
+    "type": "item_discount",
+    "target": { "categories": ["shirts"] },
+    "discount": { "kind": "percent", "bps": 4000 }
+  }
+]

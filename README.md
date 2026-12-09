@@ -31,8 +31,11 @@ Starts Postgres, two app replicas (`app1`, `app2`) and nginx in front of them.
 
 - App (through nginx, round robin): http://localhost:8080 (`GET /health` → `{"status":"ok","replica":"app-1","db":"up","ruleSetVersion":1}`). Every response has an `x-replica-id` header.
 - Each replica directly: http://localhost:8081 (app-1), http://localhost:8082 (app-2).
+- nginx may answer 502 for the first few seconds while the replicas start.
 - The schema is created automatically on start-up. Nothing is priced until a rule set is published (quotes return 503 until then).
 - Postgres: `localhost:55432` (user/password/db: `pricing`) — exposed for the harness.
+
+Example rules and cart for the walkthrough below are in [`examples/`](examples) (run the commands from the project folder).
 
 Stop with `Ctrl+C`, or `docker compose down` (add `-v` to wipe the database).
 
@@ -78,12 +81,12 @@ Rejection reasons: `worse_total`, `exclusive_with` (+ `with`), `below_threshold`
 ### Publish, quote, replay
 
 ```bash
-curl -X POST localhost:8080/rulesets -H "content-type: application/json" -d @rules.json
+curl -X POST localhost:8080/rulesets -H "content-type: application/json" -d @examples/rules.json
 # {"version":1,"publishedAt":"...","ruleCount":2}
-curl -X POST localhost:8080/quotes -H "content-type: application/json"   -d '{"cart":{"customerId":"c1","lines":[{"lineId":"1","sku":"shirt","category":"shirts","unitPrice":2000,"qty":2}]}}'
-# {"quoteId":"df99...","version":1,"total":2400,...}
+curl -X POST localhost:8080/quotes -H "content-type: application/json" -d @examples/cart.json
+# {"quoteId":"df99...","version":1,"total":3400,...}   (greedy would take the free cap and charge 4000)
 curl localhost:8080/quotes/<quoteId>/replay
-# {"version":1,"match":true,"originalTotal":2400,"replayedTotal":2400,"differences":[],...}
+# {"version":1,"match":true,"originalTotal":3400,"replayedTotal":3400,"differences":[],...}
 ```
 
 Publishing a new version afterwards does not change the replay of an old quote: it re-prices on the version and customer facts the quote recorded.
@@ -157,7 +160,7 @@ Example rule set (all money in minor units, percentages in basis points):
 ```
 
 ```bash
-curl -X POST localhost:8080/rulesets/validate -H "content-type: application/json" -d @rules.json
+curl -X POST localhost:8080/rulesets/validate -H "content-type: application/json" -d @examples/rules.json
 ```
 
 ## Performance (measured, not assumed)

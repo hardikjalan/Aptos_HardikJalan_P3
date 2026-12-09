@@ -1,0 +1,9 @@
+{
+  "cart": {
+    "customerId": "c1",
+    "lines": [
+      { "lineId": "1", "sku": "shirt", "category": "shirts", "unitPrice": 2000, "qty": 2 },
+      { "lineId": "2", "sku": "cap", "category": "hats", "unitPrice": 1000, "qty": 1 }
+    ]
+  }
+}

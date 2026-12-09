@@ -7,3 +7,5 @@ coverage/
 _prep/
 harness/data/
 harness/results/
+# submission archive (built from git, not tracked)
+*.zip
