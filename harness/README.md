@@ -10,7 +10,7 @@ Everything used to **prove** the system works, kept apart from application code 
 | `redeem-race.ts` | 200 simultaneous redemptions for one customer through nginx → 2 replicas; asserts exactly 1 success. | `npm run race` |
 | `simulate.ts` | Runs a draft rule set through `POST /rulesets/simulate` (recent real carts, read-only) and prints money change, carts cheaper/dearer, rules moving most, unused rules, engine time, warnings. | `npm run simulate -- --rules draft.json` |
 | `chaos.ts` | Failure drill: quotes + redemptions at 40/s through nginx while it stops app2, SIGKILLs app1 and restarts Postgres. Redemptions retry with the same Idempotency-Key. Fails on any 500, any key with two orders, or any redemption that never succeeds. | `npm run chaos` |
-| `optimality-gap.ts` | Engine only: prices carts at several node budgets and against a 1,000,000-node reference; reports latency, truncation and how much customers would be overcharged. | `npx tsx harness/optimality-gap.ts realistic 30` |
+| `optimality-gap.ts` | Engine only: prices carts at several node budgets and against a 1,000,000-node reference; reports latency, truncation and how much customers would be overcharged. Stage 8: 15/30 realistic carts overcharged; stage 9: 60/60 proven optimal. | `npx tsx harness/optimality-gap.ts realistic 60` |
 | `golden/` | 40 hand-computed carts; `run.ts` runs them in-process or against `--url`. | `npm run golden` |
 | `brute-force.ts` | Exhaustive reference solver (oracle for golden totals and the random property test). | used by tests |
 | `greedy.ts` | "Biggest deal first" baseline, to show which carts a naive engine misprices. | used by golden |

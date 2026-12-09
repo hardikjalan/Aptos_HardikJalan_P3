@@ -15,8 +15,9 @@ Design: [docs/DESIGN.md](docs/DESIGN.md)
 | 5 | Versioning, atomic publish, replay | ✅ |
 | 6 | Redemption + once-per-30-days across 2 replicas | ✅ |
 | 7 | Harness: load (p95) + invariant checker | ✅ (200 rps target not met on this laptop, see Performance) |
-| 8 | Rule simulation + failure hardening | ✅ (and it exposed an engine weakness, see Known limits) |
-| 9 | Final docs + packaging | ⏳ |
+| 8 | Rule simulation + failure hardening | ✅ (and it exposed an engine weakness) |
+| 9 | Engine fix: split carts into independent components | ✅ (realistic carts proven optimal; HTTP load to re-measure) |
+| 10 | Final docs + packaging | ⏳ |
 
 ## Run it
 
@@ -161,17 +162,18 @@ curl -X POST localhost:8080/rulesets/validate -H "content-type: application/json
 
 ## Performance (measured, not assumed)
 
-> **Correction found in stage 8.** The load/benchmark numbers below were measured with a generator that stacked several large order-level discounts, so *every* cart came out free; the search then proves the optimum almost immediately. The rule simulation report exposed this (all 500 carts at total 0). With the generator fixed (realistic discounts, ~3% order rules, few stackable), the engine is much slower and often cannot prove the best price within its node budget — see Known limits. The numbers below are kept as measured, for the record; they overstate the engine on realistic data.
+> **History.** Until stage 8 the load generator stacked several large order discounts, so every cart came out free and the search looked far faster than it was. With realistic data the stage-8 engine often ran out of budget and overcharged (15/30 carts, 0.31% of revenue). Stage 9 fixed the engine (cart split into independent components, design doc §1a). Engine rows below are re-measured on the corrected data; the HTTP rows are still the stage-7 runs and are being re-measured.
 
 Laptop: 4-core Intel i5-1035G1 (1.0 GHz base), Docker Desktop on Windows, everything (VM, Postgres, nginx, 2 replicas, load client) on the same machine. Full tool list in [harness/README.md](harness/README.md).
 
 | What | Result |
 |---|---|
-| Engine only, 500 rules, 30-line carts, harsh catalogue (~300 relevant rules/cart) | p50 ~13 ms, p95 ~23 ms, 0 truncated (16 rule sets) |
-| Engine only, realistic catalogue | p50 ~5 ms, p95 ~17 ms |
-| HTTP, nginx → 2 replicas × 3 engine threads, 60 rps | p95 43–71 ms, 0 errors |
-| HTTP, 100 rps | p95 ~100 ms |
-| HTTP, 200 rps | **saturated: target not met on this machine** |
+| Engine only, realistic catalogue (3,000 SKUs / 120 categories), 500 rules, 30-line carts, 900 carts | p50 3–5 ms, p95 ~13 ms, max 46 ms, **0 truncated** |
+| Best price, realistic, vs a 1,000,000-node reference (`harness/optimality-gap.ts`) | **60/60 carts proven optimal, 0 overcharged** (stage 8: 15/30 overcharged) |
+| Engine only, harsh stress catalogue (300 SKUs / 20 categories: every rule touches every cart) | p50 55–85 ms, p95 ~200 ms, all truncated (best found, flagged) |
+| HTTP, nginx → 2 replicas × 3 engine threads, 60 rps (stage 7, old data) | p95 43–71 ms, 0 errors |
+| HTTP, 100 rps (stage 7, old data) | p95 ~100 ms |
+| HTTP, 200 rps (stage 7, old data) | **saturated: target not met on this machine** |
 | Cost per quote | ~12–17 ms app CPU + ~4 ms Postgres → 200 rps needs ~4 dedicated cores |
 | Invariants after race + load with a publish every 5 s | all hold on 2,379 quotes / 6 versions; 200/200 replays match; worst replica lag 31 ms |
 
@@ -180,7 +182,7 @@ npm run load -- --rps 200 --duration 60 [--profile harsh] [--publish-every 5]
 npm run invariants
 ```
 
-What profiling changed (details in the design doc §1a): order-level savings computed in closed form (8× faster engine), a tighter bound for chained stackable discounts, a seed pass that finds cart-wide spend discounts early, the engine moved into worker threads, and quote inserts no longer wait on WAL flush.
+What changed the numbers (details in the design doc §1a): order-level savings computed in closed form (8× faster engine), a tighter bound for chained stackable discounts, the engine moved into worker threads, quote inserts no longer wait on WAL flush, and — the big one — the cart split into independent components, each solved exactly.
 
 ## Develop / test locally
 
@@ -206,7 +208,8 @@ docs/       design document
 ## Known limits
 
 - **200 rps at p95 < 50 ms is not reached on the development laptop** (knee ~60–80 rps). By the measured cost per quote it needs about twice the CPU; scale with `ENGINE_WORKERS` and replicas.
-- **The best-price search does not scale to realistic 500-rule sets yet.** On the corrected generator (`npx tsx harness/optimality-gap.ts realistic 30`), with the shipped 50,000-node budget 22 of 30 thirty-line carts hit the budget (engine p50 33 ms, p95 91 ms), and 15 of 30 were priced above the best price found with a 1,000,000-node budget — 0.31% of revenue in total, at most 34.68 on one cart. Even 1,000,000 nodes cannot prove the optimum for 13 of the 30, so the true gap is at least this. The cause is packing: bundles and buy-X-get-Y deals compete for the same units, and the search's per-unit upper bound cannot see that conflict, so it cannot prune. Truncated quotes are flagged (`trace.search.truncated: true`) and stay consistent (replay gives the same price), but they may not be the lowest. Being fixed next: split each cart into independent components (deals that share no units or groups), solve each exactly, and a packing-aware bound.
+- **Harsh rule sets still truncate.** When every rule touches every cart (the stress profile: 500 rules over 20 categories) the cart is one tangled component; the search returns the best price it finds within 50,000 nodes and sets `trace.search.truncated: true` (the result is still deterministic and replays identically). Realistic carts split into 12–18 small components and are all proven optimal. `POST /rulesets/simulate` warns marketing when a draft makes carts truncate.
+- **Tie-breaks with order-level rules** are deterministic but no longer "canonical by proof": among equal totals, unit deals keep a group shared with an order rule, and each component's own canonical choice is kept. Without order-level rules the answer is identical to an exhaustive search's (property-tested).
 - Quote inserts are asynchronously committed: a Postgres crash can lose the last few hundred ms of quotes (orders and claims are fully durable).
 - Replicas follow a publish within NOTIFY latency (sub-second); if a NOTIFY is lost, within the 2 s poll. During that window another replica can still quote the previous version (each quote records which).
 - Publishes take effect immediately; there are no scheduled publishes (use `validFrom` in rules).

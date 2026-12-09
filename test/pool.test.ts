@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, it } from "vitest";
+import { generateCarts, generateRules } from "../harness/generate.js";
 import { GOLDEN } from "../harness/golden/cases.js";
 import { contextFor } from "../harness/golden/run.js";
 import { parseRuleSet, type Rule } from "../src/domain/rules.js";
@@ -34,17 +35,22 @@ describe("EnginePool (worker threads)", () => {
   });
 
   it("a crashed worker fails only its in-flight calls; the pool replaces it and carries on", async () => {
-    const crashy = new EnginePool(1, async (v) => versions.get(v)!);
+    // A deliberately heavy job (harsh stress profile: one giant component) so the call is
+    // still running when the worker dies.
+    const heavy = parseRuleSet(generateRules(9, 500, { profile: "harsh" }));
+    if (!heavy.ok) throw new Error(heavy.errors.join());
+    const cart = generateCarts(9, 1, { profile: "harsh" })[0]!;
+    const ctx = { pricedAt: "2026-01-01T00:00:00Z" };
+    const crashy = new EnginePool(1, async () => heavy.value);
     try {
-      const c = GOLDEN[0]!;
-      expect((await crashy.price(1, c.cart, contextFor(c))).version).toBe(1);
-      const inflight = crashy.price(1, c.cart, contextFor(c));
+      const first = await crashy.price(1, cart, ctx); // warms the worker (rules compiled)
+      const inflight = crashy.price(1, cart, ctx);
       // Kill the only worker under the call (stands in for an OOM or a native crash).
       await (crashy as unknown as { slots: { worker: { terminate(): Promise<number> } }[] }).slots[0]!.worker.terminate();
       await expect(inflight).rejects.toThrow(/exited/);
       // The replacement knows no versions; the pool re-sends the rules and prices normally.
-      const again = await crashy.price(1, c.cart, contextFor(c));
-      expect(JSON.stringify(again)).toBe(JSON.stringify(priceCart(compileRuleSet(versions.get(1)!, 1), c.cart, contextFor(c))));
+      const again = await crashy.price(1, cart, ctx);
+      expect(JSON.stringify(again)).toBe(JSON.stringify(first));
     } finally {
       await crashy.close();
     }

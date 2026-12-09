@@ -5,13 +5,19 @@ import type { RuleType } from "../domain/rules.js";
 import { buildClasses, generateCandidates, type Candidate } from "./candidates.js";
 import { relevantRules, type CompiledRule, type CompiledRuleSet } from "./compile.js";
 import { checkConditions, type PricingContext } from "./context.js";
-import { assignUnits, search, stackableSavings } from "./search.js";
+import { assignUnits, search, searchWithoutSplit, stackableSavings, type SearchInput } from "./search.js";
 
 export interface PriceOptions {
   /** Max search nodes before returning best-so-far (flagged in the trace). */
   nodeBudget?: number;
   /** Max combinations enumerated per multi-unit rule. */
   candidateLimit?: number;
+  /**
+   * "auto" (default): split the cart into independent components unless it is tiny or one
+   * component is a giant tangle. "always": always split (tests). "never": one search over the
+   * whole cart, the pre-split engine (tests and diagnostics).
+   */
+  split?: "auto" | "always" | "never";
 }
 
 export interface AppliedRule {
@@ -93,7 +99,7 @@ export function priceCart(rs: CompiledRuleSet, cart: Cart, ctx: PricingContext, 
     }
   }
 
-  const { best, nodes, truncated } = search({
+  const { best, nodes, truncated } = (opts.split === "never" ? searchWithoutSplit : (i: SearchInput) => search(i, opts.split === "always" ? "always" : "auto"))({
     units,
     classes,
     candidates,
