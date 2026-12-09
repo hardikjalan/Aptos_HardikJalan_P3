@@ -51,11 +51,13 @@
 
 | Rate | p95 | Errors |
 |---|---|---|
-| 60 rps | 43–71 ms (noisy) | 0 |
-| 100 rps | ~100 ms | |
-| 200 rps | saturated | |
+| 30 rps | 25 ms | 0 |
+| 60 rps | 37 ms | 0 |
+| 100 rps | 110 ms | 0 |
+| 150 rps | 633 ms (queueing) | 0 |
+| 200 rps | saturated (2.4 s) | 8% timeouts |
 
-A quote costs ~12–17 ms of app CPU plus ~4 ms of Postgres, so 200 rps needs ~4 dedicated cores for the service. This 4-core ultrabook also runs the Docker VM, Postgres and the load generator. **The 200 rps / p95 < 50 ms target is not met on this machine.** By the capacity model it needs about twice this CPU (or more replicas / `ENGINE_WORKERS`). I state that rather than tune the benchmark until it passes.
+Stage 9 engine, corrected data. Server-side p95 at 60 rps: engine 17 ms, customer facts 2 ms, quote insert 8 ms. This 4-core ultrabook also runs the Docker VM, Postgres, nginx and the load generator, and another desktop app held ~50% CPU during the runs. **The 200 rps / p95 < 50 ms target is not met on this machine**; it is met up to ~60 rps. More cores, replicas or `ENGINE_WORKERS` is the lever. I state that rather than tune the benchmark until it passes.
 
 **Two infrastructure fixes from the load test:**
 - *Engine worker pool.* The engine runs in a **worker-thread pool** per replica (`ENGINE_WORKERS`, 3 in compose), so the main thread keeps HTTP and Postgres responsive. A quote still sends its one chosen version to the worker; workers compile and cache versions, and results are tested byte-identical.
@@ -167,7 +169,7 @@ Migrations are TypeScript strings compiled into the app, applied at start-up und
 - **Random adversarial instances:** 400 per test run, B&B must equal brute force.
 - **Determinism:** each golden cart priced 1000× (traps) / 50× (others) → byte-identical JSON.
 - **Money invariants on every quote:** Σ line nets = total, Σ order shares = order discount, Σ applied savings = total discount.
-- **Invariant checker over the live system** (`harness/invariants.ts`, after load + race): money adds up on every stored quote, one published version per quote, 200 random replays through nginx, once-per-N-days never doubled, order total = quote total. Last run: 2,379 quotes across 6 versions published every 5 s under load: all hold; worst replica lag 31 ms.
+- **Invariant checker over the live system** (`harness/invariants.ts`, after load + race): money adds up on every stored quote, one published version per quote, 200 random replays through nginx, once-per-N-days never doubled, order total = quote total. Last run (stage 9): all hold on 20,000 quotes; 200/200 replays of current-engine quotes match. Older quotes from the previous engine replay with identical totals; some differ in node count or tie split, which `--since` reports separately (§7: no engine version per quote yet).
 - **Versions against real Postgres** (`npm run test:db`): 200 quotes on 2 replicas while 5 versions are published; each quote's total equals exactly what its own version gives (no mixing) and all 200 replays match.
 
 ## 6b. Rule simulation (`POST /rulesets/simulate`, `src/simulation/`)

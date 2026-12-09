@@ -16,7 +16,7 @@ Design: [docs/DESIGN.md](docs/DESIGN.md)
 | 6 | Redemption + once-per-30-days across 2 replicas | ✅ |
 | 7 | Harness: load (p95) + invariant checker | ✅ (200 rps target not met on this laptop, see Performance) |
 | 8 | Rule simulation + failure hardening | ✅ (and it exposed an engine weakness) |
-| 9 | Engine fix: split carts into independent components | ✅ (realistic carts proven optimal; HTTP load to re-measure) |
+| 9 | Engine fix: split carts into independent components | ✅ (realistic carts proven optimal; 60 rps p95 37 ms) |
 | 10 | Final docs + packaging | ⏳ |
 
 ## Run it
@@ -162,7 +162,7 @@ curl -X POST localhost:8080/rulesets/validate -H "content-type: application/json
 
 ## Performance (measured, not assumed)
 
-> **History.** Until stage 8 the load generator stacked several large order discounts, so every cart came out free and the search looked far faster than it was. With realistic data the stage-8 engine often ran out of budget and overcharged (15/30 carts, 0.31% of revenue). Stage 9 fixed the engine (cart split into independent components, design doc §1a). Engine rows below are re-measured on the corrected data; the HTTP rows are still the stage-7 runs and are being re-measured.
+> **History.** Until stage 8 the load generator stacked several large order discounts, so every cart came out free and the search looked far faster than it was. With realistic data the stage-8 engine often ran out of budget and overcharged (15/30 carts, 0.31% of revenue). Stage 9 fixed the engine (cart split into independent components, design doc §1a). All rows below are re-measured on the corrected data with the stage-9 engine.
 
 Laptop: 4-core Intel i5-1035G1 (1.0 GHz base), Docker Desktop on Windows, everything (VM, Postgres, nginx, 2 replicas, load client) on the same machine. Full tool list in [harness/README.md](harness/README.md).
 
@@ -171,11 +171,14 @@ Laptop: 4-core Intel i5-1035G1 (1.0 GHz base), Docker Desktop on Windows, everyt
 | Engine only, realistic catalogue (3,000 SKUs / 120 categories), 500 rules, 30-line carts, 900 carts | p50 3–5 ms, p95 ~13 ms, max 46 ms, **0 truncated** |
 | Best price, realistic, vs a 1,000,000-node reference (`harness/optimality-gap.ts`) | **60/60 carts proven optimal, 0 overcharged** (stage 8: 15/30 overcharged) |
 | Engine only, harsh stress catalogue (300 SKUs / 20 categories: every rule touches every cart) | p50 55–85 ms, p95 ~200 ms, all truncated (best found, flagged) |
-| HTTP, nginx → 2 replicas × 3 engine threads, 60 rps (stage 7, old data) | p95 43–71 ms, 0 errors |
-| HTTP, 100 rps (stage 7, old data) | p95 ~100 ms |
-| HTTP, 200 rps (stage 7, old data) | **saturated: target not met on this machine** |
-| Cost per quote | ~12–17 ms app CPU + ~4 ms Postgres → 200 rps needs ~4 dedicated cores |
-| Invariants after race + load with a publish every 5 s | all hold on 2,379 quotes / 6 versions; 200/200 replays match; worst replica lag 31 ms |
+| HTTP, nginx → 2 replicas × 3 engine threads, 30 rps | p50 14 ms, **p95 25 ms**, 0 errors |
+| HTTP, 60 rps | p50 14 ms, **p95 37 ms**, p99 81 ms, 0 errors |
+| HTTP, 100 rps | p50 19 ms, p95 110 ms, 0 errors |
+| HTTP, 150 rps | p50 52 ms, p95 633 ms, 0 errors (queueing) |
+| HTTP, 200 rps | **saturated on this machine** (p95 2.4 s, 8% client timeouts): target not met here |
+| Invariants after all of the above | all hold on 20,000 quotes; 200/200 replays of current-engine quotes match; replica lag 0 ms |
+
+Load runs used the in-network client (harness/README.md) while another desktop app kept the laptop's CPU at ~50% with the stack idle; the knee would sit higher on a quiet or larger machine. Older quotes priced by the stage-8 engine replay with the **same total** in all 200 sampled; 192 differ in search node count or in how a tie is split, which is why quotes should record an engine version (Known limits).
 
 ```bash
 npm run load -- --rps 200 --duration 60 [--profile harsh] [--publish-every 5]
@@ -207,7 +210,8 @@ docs/       design document
 
 ## Known limits
 
-- **200 rps at p95 < 50 ms is not reached on the development laptop** (knee ~60–80 rps). By the measured cost per quote it needs about twice the CPU; scale with `ENGINE_WORKERS` and replicas.
+- **200 rps at p95 < 50 ms is not reached on the development laptop.** It holds p95 < 50 ms up to ~60 rps and serves 150 rps without errors; 200 rps saturates this 4-core ultrabook, which also runs Docker, Postgres, nginx and the load client. Scale with `ENGINE_WORKERS` and replicas.
+- **Replay across engine releases.** Replay runs today's engine; quotes do not yet record which engine priced them, so after an engine change old quotes can replay with a different tie split or node count (totals were identical in every sampled case). `npm run invariants -- --since <deploy time>` checks the current engine's quotes strictly and reports older ones separately.
 - **Harsh rule sets still truncate.** When every rule touches every cart (the stress profile: 500 rules over 20 categories) the cart is one tangled component; the search returns the best price it finds within 50,000 nodes and sets `trace.search.truncated: true` (the result is still deterministic and replays identically). Realistic carts split into 12–18 small components and are all proven optimal. `POST /rulesets/simulate` warns marketing when a draft makes carts truncate.
 - **Tie-breaks with order-level rules** are deterministic but no longer "canonical by proof": among equal totals, unit deals keep a group shared with an order rule, and each component's own canonical choice is kept. Without order-level rules the answer is identical to an exhaustive search's (property-tested).
 - Quote inserts are asynchronously committed: a Postgres crash can lose the last few hundred ms of quotes (orders and claims are fully durable).

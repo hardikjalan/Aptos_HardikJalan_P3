@@ -4,6 +4,7 @@
  *
  *   npx tsx harness/invariants.ts [--db postgres://pricing:pricing@localhost:55432/pricing]
  *                                 [--url http://localhost:8080] [--replays 200] [--limit 20000]
+ *                                 [--since 2026-12-09T03:49:57Z]
  *
  * 1. Money (every stored quote): Σ line nets = total; total = subtotal − discount;
  *    discount = unit + order; Σ line unit discounts = unit discount; Σ order shares = order
@@ -12,6 +13,10 @@
  *    versions), and the version was published before the quote was priced. Also reports how
  *    long after a newer publish a replica still quoted the old version (replica lag).
  * 3. Replay: N random quotes re-priced through GET /quotes/{id}/replay must all match.
+ *    Replay runs TODAY's engine. Quotes priced by an earlier engine release can legitimately
+ *    differ (a truncated search, a different tie-break); quotes do not record the engine
+ *    version yet. --since <time the current build started> limits the invariant to quotes
+ *    priced by the current engine and reports older mismatches separately, as information.
  * 4. Once per N days: no customer has two CONFIRMED orders using the same limited rule within
  *    its window, and every confirmed claim belongs to a confirmed order.
  * 5. Orders: an order's total equals its quote's total.
@@ -27,6 +32,7 @@ const DB = arg("db", "postgres://pricing:pricing@localhost:55432/pricing");
 const BASE = arg("url", "http://localhost:8080");
 const REPLAYS = Number(arg("replays", "200"));
 const LIMIT = Number(arg("limit", "20000"));
+const SINCE = arg("since", "");
 
 interface Line { lineId: string; gross: number; unitDiscount: number; orderDiscountShare: number; net: number }
 interface Result {
@@ -84,27 +90,45 @@ report("each quote priced on exactly one, already published version", quotes.len
 console.log(`          replica lag: a superseded version was still quoted at most ${Math.max(0, maxLagMs)} ms after the newer publish`);
 
 // ---- 3: replay ---------------------------------------------------------------------------
-const sample = (
-  await pool.query<{ id: string }>("SELECT id FROM quotes ORDER BY md5(id::text) LIMIT $1", [REPLAYS])
-).rows;
-const replayBad: string[] = [];
-const replicas: Record<string, number> = {};
-for (let i = 0; i < sample.length; i += 20) {
-  await Promise.all(
-    sample.slice(i, i + 20).map(async ({ id }) => {
-      try {
-        const res = await fetch(`${BASE}/quotes/${id}/replay`);
-        const rep = res.headers.get("x-replica-id") ?? "?";
-        replicas[rep] = (replicas[rep] ?? 0) + 1;
-        const body = (await res.json()) as { match?: boolean; differences?: string[] };
-        if (res.status !== 200 || !body.match) replayBad.push(`${id}: status ${res.status}, differences ${JSON.stringify(body.differences)}`);
-      } catch (err) {
-        replayBad.push(`${id}: ${(err as Error).message}`);
-      }
-    }),
-  );
+async function replayAll(ids: string[]) {
+  const bad: string[] = [];
+  const replicas: Record<string, number> = {};
+  for (let i = 0; i < ids.length; i += 20) {
+    await Promise.all(
+      ids.slice(i, i + 20).map(async (id) => {
+        try {
+          const res = await fetch(`${BASE}/quotes/${id}/replay`);
+          const rep = res.headers.get("x-replica-id") ?? "?";
+          replicas[rep] = (replicas[rep] ?? 0) + 1;
+          const body = (await res.json()) as { match?: boolean; differences?: string[] };
+          if (res.status !== 200 || !body.match) bad.push(`${id}: status ${res.status}, differences ${JSON.stringify(body.differences?.slice(0, 4))}`);
+        } catch (err) {
+          bad.push(`${id}: ${(err as Error).message}`);
+        }
+      }),
+    );
+  }
+  return { bad, replicas };
 }
-report(`replay matches the original (served by ${JSON.stringify(replicas)})`, sample.length, replayBad);
+const current = (
+  await pool.query<{ id: string }>(
+    "SELECT id FROM quotes WHERE $2 = '' OR priced_at >= $2::timestamptz ORDER BY md5(id::text) LIMIT $1",
+    [REPLAYS, SINCE],
+  )
+).rows.map((r) => r.id);
+const cur = await replayAll(current);
+report(
+  `replay matches the original${SINCE ? ` (quotes since ${SINCE})` : ""} (served by ${JSON.stringify(cur.replicas)})`,
+  current.length,
+  cur.bad,
+);
+if (SINCE) {
+  const older = (
+    await pool.query<{ id: string }>("SELECT id FROM quotes WHERE priced_at < $2::timestamptz ORDER BY md5(id::text) LIMIT $1", [REPLAYS, SINCE])
+  ).rows.map((r) => r.id);
+  const old = await replayAll(older);
+  console.log(`  info  replay of ${older.length} quotes priced by an earlier engine release: ${older.length - old.bad.length} identical, ${old.bad.length} differ (expected after an engine change)`);
+}
 
 // ---- 4: once per N days ------------------------------------------------------------------
 const confirmed = (
